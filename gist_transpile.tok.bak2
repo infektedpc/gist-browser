@@ -1,0 +1,172 @@
+use "gist_types.tok"
+
+fn emit_str(buf: []u8, pos: i64, s: []u8) -> i64 {
+  n := len(s)
+  for i in 0..n {
+    buf[pos + i] = s[i]
+  }
+  ret pos + n
+}
+
+fn emit_int(buf: []u8, pos: i64, val: i64) -> i64 {
+  if val == 0 {
+    buf[pos] = 48
+    ret pos + 1
+  }
+  v := val
+  p := pos
+  if v < 0 {
+    buf[p] = 45
+    p += 1
+    v = 0 - v
+  }
+  start := p
+  for v > 0 {
+    rem := v - (v / 10) * 10
+    buf[p] = u8(48 + rem)
+    p += 1
+    v = v / 10
+  }
+  end := p - 1
+  for start < end {
+    tmp := buf[start]
+    buf[start] = buf[end]
+    buf[end] = tmp
+    start += 1
+    end -= 1
+  }
+  ret p
+}
+
+fn emit_escaped_slice(buf: []u8, pos: i64, pool: []u8, off: i64, count: i64, preserve_nl: bool) -> i64 {
+  p := pos
+  s_off := off
+  s_len := count
+  if !preserve_nl {
+    for s_len > 0 && pool[s_off] == 32 {
+      s_off += 1
+      s_len -= 1
+    }
+    for s_len > 0 && pool[s_off + s_len - 1] == 32 {
+      s_len -= 1
+    }
+  }
+
+  for i in 0..s_len {
+    c := pool[s_off + i]
+    if c == 34 || c == 92 { // '"' or '\'
+      buf[p] = 92
+      p += 1
+      buf[p] = c
+      p += 1
+    } else if c == 10 { // '\n'
+      if preserve_nl {
+        buf[p] = 92
+        p += 1
+        buf[p] = 110 // 'n'
+        p += 1
+      } else {
+        buf[p] = 32
+        p += 1
+      }
+    } else if c == 13 || c == 9 {
+      buf[p] = 32
+      p += 1
+    } else if c >= 32 {
+      buf[p] = c
+      p += 1
+    }
+  }
+  ret p
+}
+
+fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, scroll_idx: i64) -> []u8 {
+  out := alloc(u8, 262144) // 256 KiB cap
+  p := 0
+
+  // Top browser chrome
+  p = emit_str(out, p, "window \"Tok Gist Browser\" {\n")
+  p = emit_str(out, p, "  col gap=2 pad=2 {\n")
+  p = emit_str(out, p, "    row gap=1 {\n")
+  p = emit_str(out, p, "      button \"<\" id=nav_back ghost shrink=0\n")
+  p = emit_str(out, p, "      button \">\" id=nav_fwd ghost shrink=0\n")
+  p = emit_str(out, p, "      input \"")
+  p = emit_escaped_slice(out, p, url_buf, 0, url_len, false)
+  p = emit_str(out, p, "\" id=url_bar\n")
+  p = emit_str(out, p, "      button \"Go\" id=nav_go primary shrink=0\n")
+  p = emit_str(out, p, "    }\n")
+
+  // Main readable document panel
+  p = emit_str(out, p, "    panel pad=3 {\n")
+  p = emit_str(out, p, "      col gap=2 {\n")
+
+  start := scroll_idx
+  if start < 0 {
+    start = 0
+  }
+  if doc.node_count > 0 && start >= doc.node_count {
+    start = doc.node_count - 1
+  }
+
+  widget_count := 0
+  for idx in start..doc.node_count {
+    if widget_count >= 128 || p > 245000 {
+      break
+    }
+
+    node := doc.nodes[idx]
+    match node.kind {
+      Heading => {
+        p = emit_str(out, p, "        heading \"")
+        p = emit_escaped_slice(out, p, doc.text_pool, node.text_off, node.text_len, false)
+        p = emit_str(out, p, "\"\n")
+      }
+      Paragraph => {
+        p = emit_str(out, p, "        label \"")
+        p = emit_escaped_slice(out, p, doc.text_pool, node.text_off, node.text_len, false)
+        p = emit_str(out, p, "\"\n")
+      }
+      Code => {
+        p = emit_str(out, p, "        card pad=2 {\n          label \"")
+        p = emit_escaped_slice(out, p, doc.text_pool, node.text_off, node.text_len, true)
+        p = emit_str(out, p, "\" dim\n        }\n")
+      }
+      Link => {
+        p = emit_str(out, p, "        button \"")
+        p = emit_escaped_slice(out, p, doc.text_pool, node.text_off, node.text_len, false)
+        p = emit_str(out, p, "\" id=link_")
+        p = emit_int(out, p, idx)
+        p = emit_str(out, p, " ghost\n")
+      }
+      Input => {
+        p = emit_str(out, p, "        input \"")
+        p = emit_escaped_slice(out, p, doc.text_pool, node.text_off, node.text_len, false)
+        p = emit_str(out, p, "\" id=in_")
+        p = emit_int(out, p, idx)
+        p = emit_str(out, p, "\n")
+      }
+      Button => {
+        p = emit_str(out, p, "        button \"")
+        p = emit_escaped_slice(out, p, doc.text_pool, node.text_off, node.text_len, false)
+        p = emit_str(out, p, "\" id=btn_")
+        p = emit_int(out, p, idx)
+        p = emit_str(out, p, " primary\n")
+      }
+    }
+    widget_count += 1
+  }
+
+  // Footer status indicator
+  p = emit_str(out, p, "        label \"Block ")
+  p = emit_int(out, p, start + 1)
+  p = emit_str(out, p, " / ")
+  p = emit_int(out, p, doc.node_count)
+  p = emit_str(out, p, "\" dim\n")
+
+  p = emit_str(out, p, "      }\n")
+  p = emit_str(out, p, "    }\n")
+  p = emit_str(out, p, "  }\n")
+  p = emit_str(out, p, "}\n")
+
+  ret sub(out, 0, p)
+}

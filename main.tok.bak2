@@ -1,0 +1,322 @@
+use "tokui.tok"
+use "gist_types.tok"
+use "gist_parse.tok"
+use "gist_transpile.tok"
+
+// ============================================================================
+// 1. C ABI FFI Bindings (<= 6 args, non-variadic)
+// ============================================================================
+
+extern fn wl_host_init(w: i64, h: i64, title: []u8) -> i64
+extern fn wl_host_present(rgba_buf: []u8, w: i64, h: i64) -> i64
+extern fn wl_host_poll_event(out_ev: []i64) -> i64
+extern fn wl_host_shutdown() -> i64
+
+extern fn gist_http_fetch(url: []u8, post_body: []u8, out_buf: []u8) -> i64
+
+fn fetch_page(url_buf: []u8, url_len: i64, post_body: []u8) -> ![]u8 !io {
+  c_url := alloc(u8, url_len + 1)
+  copy_bytes(c_url, 0, url_buf, 0, url_len)
+  c_url[url_len] = 0
+
+  raw := alloc(u8, 524288) // 512 KiB arena buffer
+  n := gist_http_fetch(c_url, post_body, raw)
+  if n < 0 {
+    ret err(n)
+  }
+  ret ok(sub(raw, 0, n))
+}
+
+
+// ============================================================================
+// 2. Browser State & Persistent Helpers
+// ============================================================================
+
+struct BrowserState {
+  url_buf: []u8,
+  url_len: i64,
+  hist_pool: []u8,
+  hist_lens: []i64,
+  hist_count: i64,
+  hist_idx: i64,
+  frame_rgba: []u8,
+  win_w: i64,
+  win_h: i64,
+  scroll_idx: i64,
+  needs_nav: bool,
+  needs_redraw: bool,
+  running: bool,
+}
+
+fn copy_bytes(dst: []u8, dst_off: i64, src: []u8, src_off: i64, count: i64) -> i64 {
+  for i in 0..count {
+    dst[dst_off + i] = src[src_off + i]
+  }
+  ret dst_off + count
+}
+
+fn push_history(st: BrowserState) -> BrowserState {
+  next := st
+  if next.hist_count < 64 {
+    slot := next.hist_count
+    copy_bytes(next.hist_pool, slot * 512, next.url_buf, 0, next.url_len)
+    next.hist_lens[slot] = next.url_len
+    next.hist_idx = slot
+    next.hist_count += 1
+  }
+  ret next
+}
+
+fn load_history(st: BrowserState, slot: i64) -> BrowserState {
+  next := st
+  if slot >= 0 && slot < next.hist_count {
+    n := next.hist_lens[slot]
+    copy_bytes(next.url_buf, 0, next.hist_pool, slot * 512, n)
+    next.url_len = n
+    next.hist_idx = slot
+    next.needs_nav = true
+  }
+  ret next
+}
+
+// Resolves absolute ("https://...") or root-relative ("/path") href into url_buf
+fn apply_href(st: BrowserState, pool: []u8, href_off: i64, href_len: i64) -> BrowserState {
+  next := st
+  if href_len <= 0 {
+    ret next
+  }
+  // Check for "http://" or "https://"
+  if href_len >= 7 && pool[href_off] == 104 && pool[href_off + 1] == 116 && pool[href_off + 2] == 116 && pool[href_off + 3] == 112 {
+    n := href_len
+    if n > 511 { n = 511 }
+    copy_bytes(next.url_buf, 0, pool, href_off, n)
+    next.url_len = n
+    ret push_history(next)
+  }
+  // Root-relative path ("/...") -> keep scheme + host from current url_buf
+  if pool[href_off] == 47 {
+    slashes := 0
+    origin_end := next.url_len
+    for i in 0..next.url_len {
+      if next.url_buf[i] == 47 {
+        slashes += 1
+        if slashes == 3 {
+          origin_end = i
+          break
+        }
+      }
+    }
+    n := href_len
+    if origin_end + n > 511 { n = 511 - origin_end }
+    copy_bytes(next.url_buf, origin_end, pool, href_off, n)
+    next.url_len = origin_end + n
+    ret push_history(next)
+  }
+  ret next
+}
+
+fn parse_trailing_int(s: []u8, start: i64) -> i64 {
+  val := 0
+  for i in start..len(s) {
+    c := s[i]
+    if c >= 48 && c <= 57 {
+      val = val * 10 + i64(c - 48)
+    }
+  }
+  ret val
+}
+
+fn starts_with(s: []u8, prefix: []u8) -> bool {
+  plen := len(prefix)
+  if len(s) < plen { ret false }
+  for i in 0..plen {
+    if s[i] != prefix[i] { ret false }
+  }
+  ret true
+}
+
+fn str_eq(a: []u8, b: []u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) {
+    if a[i] != b[i] { ret false }
+  }
+  ret true
+}
+
+// ============================================================================
+// 3. Networking (!io)
+// ============================================================================
+
+// ============================================================================
+// 4. Main Loop: Startup -> Navigation -> Render/Scroll/Resize
+// ============================================================================
+
+fn main() !io {
+  // 1. STARTUP: Persistent allocations BEFORE page_mark
+  max_w := 1920
+  max_h := 1200
+  init_w := 960
+  init_h := 640
+
+  st := BrowserState {
+    url_buf: alloc(u8, 512),
+    url_len: 0,
+    hist_pool: alloc(u8, 64 * 512),
+    hist_lens: alloc(i64, 64),
+    hist_count: 0,
+    hist_idx: 0,
+    frame_rgba: alloc(u8, max_w * max_h * 4),
+    win_w: init_w,
+    win_h: init_h,
+    scroll_idx: 0,
+    needs_nav: true,
+    needs_redraw: true,
+    running: true,
+  }
+
+  start_url := "https://example.com"
+  if nargs() > 1 {
+    start_url = arg(1)
+  }
+  st.url_len = copy_bytes(st.url_buf, 0, start_url, 0, len(start_url))
+  st = push_history(st)
+
+  if wl_host_init(st.win_w, st.win_h, "Tok Gist Browser\0") < 0 {
+    eprint("Failed to connect to Wayland wl_shm host\n")
+    exit(1)
+  }
+
+  // Watermark 1: Everything above this survives across page loads
+  page_mark := arena_mark()
+  frame_mark := page_mark
+
+  active_doc := GistDoc {
+    text_pool: alloc(u8, 1),
+    pool_len: 0,
+    nodes: alloc(GistNode, 1),
+    node_count: 0,
+  }
+
+  ev := alloc(i64, 4)
+  empty_post := alloc(u8, 1)
+  empty_post[0] = 0
+
+  for st.running {
+    // 2. NAVIGATION CYCLE: Reclaims old HTML + GistDoc
+    if st.needs_nav {
+      arena_reset(page_mark)
+      st.scroll_idx = 0
+
+      res := fetch_page(st.url_buf, st.url_len, empty_post)
+      match res {
+        Ok(html) => {
+          active_doc = parse_gist(html)
+        }
+        Err(msg) => {
+          active_doc = parse_gist("<h1>Fetch Error</h1><p>Unable to load page.</p>")
+        }
+      }
+
+      // Watermark 2: Lock parsed GistDoc; frame resets reclaim .tui + tokui
+      frame_mark = arena_mark()
+      st.needs_nav = false
+      st.needs_redraw = true
+    }
+
+    // 3. RENDER / SCROLL / RESIZE CYCLE: Reclaims .tui + tokui scratch
+    if st.needs_redraw {
+      arena_reset(frame_mark)
+
+      tui_src := emit_tui(active_doc, st.url_buf, st.url_len, st.scroll_idx)
+      pixels := sub(st.frame_rgba, 0, st.win_w * st.win_h * 4)
+
+      // Compile .tui & paint RGBA via tokui.tok (adjust to exact tu_* wrapper)
+      if tu_compile_and_paint(tui_src, st.win_w, st.win_h, pixels) == 0 {
+        wl_host_present(pixels, st.win_w, st.win_h)
+      }
+      st.needs_redraw = false
+    }
+
+    // 4. EVENT LOOP
+    if wl_host_poll_event(ev) > 0 {
+      etype := ev[0]
+      if etype == 1 { // Quit
+        st.running = false
+      } else if etype == 2 { // Resize (w, h)
+        if ev[1] > 0 && ev[2] > 0 && ev[1] <= max_w && ev[2] <= max_h {
+          st.win_w = ev[1]
+          st.win_h = ev[2]
+          st.needs_redraw = true
+        }
+      } else if etype == 3 { // Scroll (dy)
+        st.scroll_idx += ev[1]
+        if st.scroll_idx < 0 { st.scroll_idx = 0 }
+        if active_doc.node_count > 0 && st.scroll_idx >= active_doc.node_count {
+          st.scroll_idx = active_doc.node_count - 1
+        }
+        st.needs_redraw = true
+      } else if etype == 4 { // Click (x, y)
+        hit_id := tu_hit_test(ev[1], ev[2])
+        if str_eq(hit_id, "nav_back") {
+          st = load_history(st, st.hist_idx - 1)
+        } else if str_eq(hit_id, "nav_fwd") {
+          st = load_history(st, st.hist_idx + 1)
+        } else if str_eq(hit_id, "nav_go") {
+          st = push_history(st)
+          st.needs_nav = true
+        } else if starts_with(hit_id, "link_") {
+          idx := parse_trailing_int(hit_id, 5)
+          if idx >= 0 && idx < active_doc.node_count {
+            node := active_doc.nodes[idx]
+            st = apply_href(st, active_doc.text_pool, node.target_off, node.target_len)
+            st.needs_nav = true
+          }
+        }
+      } else if etype == 5 { // Printable ASCII typed into URL bar
+        ch := u8(ev[1])
+        if st.url_len < 510 && ch >= 32 && ch <= 126 {
+          st.url_buf[st.url_len] = ch
+          st.url_len += 1
+          st.needs_redraw = true
+        }
+      } else if etype == 6 { // Enter -> Navigate
+        if st.url_len > 0 {
+          st = push_history(st)
+          st.needs_nav = true
+        }
+      } else if etype == 7 { // Backspace
+        if st.url_len > 0 {
+          st.url_len -= 1
+          st.needs_redraw = true
+        }
+      }
+    }
+  }
+
+  wl_host_shutdown()
+}
+fn tu_compile_and_paint(src:[]u8, w:i64, h:i64, pixels:[]u8) -> i64 !io {
+  rc := tu_compile(src, "", w, h)
+  if rc != 0 { ret rc }
+  tu_paint()
+  y := 0
+  for y < h {
+    rows := tu_rgba_rows(y, h - y)
+    if len(rows) == 0 { ret 4 }
+    for i in 0..len(rows) { pixels[y * w * 4 + i] = rows[i] }
+    y += len(rows) / (w * 4)
+  }
+  ret 0
+}
+fn tu_hit_test(x:i64, y:i64) -> []u8 {
+  best := -1
+  best_area := 0
+  for i in 0..g_nnodes {
+    if n_dlen[i] > 0 && x >= n_x[i] && x < n_x[i] + n_rw[i] && y >= n_y[i] && y < n_y[i] + n_rh[i] {
+      area := n_rw[i] * n_rh[i]
+      if best < 0 || area <= best_area { best = i; best_area = area }
+    }
+  }
+  if best < 0 { ret "" }
+  ret sub(g_pool, n_doff[best], n_doff[best] + n_dlen[best])
+}
