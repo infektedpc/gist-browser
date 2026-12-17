@@ -234,7 +234,7 @@ fn main() !io {
     if st.needs_redraw {
       arena_reset(frame_mark)
 
-      tui_src := emit_tui(active_doc, st.url_buf, st.url_len, st.scroll_idx)
+      tui_src := emit_tui(active_doc, st.url_buf, st.url_len, EmitView{scroll_idx:st.scroll_idx, win_w:st.win_w, win_h:st.win_h})
       pixels := sub(st.frame_rgba, 0, st.win_w * st.win_h * 4)
 
       // Compile .tui & paint RGBA via tokui.tok (adjust to exact tu_* wrapper)

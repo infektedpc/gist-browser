@@ -44,6 +44,7 @@ static size_t shm_size = 0;
 static int win_w = 960;
 static int win_h = 640;
 static int configured = 0;
+static int maximized = 0;
 
 static struct xkb_context *xkb_ctx = NULL;
 static struct xkb_keymap *xkb_keymap = NULL;
@@ -91,6 +92,11 @@ static void xdg_surface_configure(void *d, struct xdg_surface *xs, uint32_t seri
 static const struct xdg_surface_listener xdg_surf_listener = { .configure = xdg_surface_configure };
 
 static void toplevel_configure(void *d, struct xdg_toplevel *tl, int32_t w, int32_t h, struct wl_array *states) {
+    maximized = 0;
+    uint32_t *st;
+    wl_array_for_each(st, states) {
+        if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) maximized = 1;
+    }
     if (w > 0 && h > 0 && (w != win_w || h != win_h)) {
         win_w = w;
         win_h = h;
@@ -115,10 +121,44 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
     ptr_x = wl_fixed_to_int(x); ptr_y = wl_fixed_to_int(y);
 }
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t btn, uint32_t state) {
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED && btn == 0x110 /* BTN_LEFT */) {
-        if (ptr_y < 40 && xdg_toplevel && seat) xdg_toplevel_move(xdg_toplevel, seat, s);
-    else push_ev(EV_CLICK, ptr_x, ptr_y);
+    if (state != WL_POINTER_BUTTON_STATE_PRESSED || btn != 0x110 /* BTN_LEFT */) return;
+    if (!xdg_toplevel || !seat) {
+        push_ev(EV_CLICK, ptr_x, ptr_y);
+        return;
     }
+    // Window controls painted by tokui.tok (K_WINDOW): titlebar is
+    // 40px tall; glyph centres at win_w-60 (minimize), win_w-40
+    // (maximize), win_w-20 (close), y=20. Hit zones are 20px wide
+    // each, matching those centres. Keep in sync with tokui.tok.
+    if (ptr_y < 40 && ptr_x >= win_w - 70) {
+        if (ptr_x >= win_w - 30) {
+            push_ev(EV_QUIT, 0, 0);
+        } else if (ptr_x >= win_w - 50) {
+            if (maximized) xdg_toplevel_unset_maximized(xdg_toplevel);
+            else xdg_toplevel_set_maximized(xdg_toplevel);
+        } else {
+            xdg_toplevel_set_minimized(xdg_toplevel);
+        }
+        return;
+    }
+    // Resize edges (6px), not while maximized. Edge bits match
+    // xdg_toplevel_resize_edge: top=1 bottom=2 left=4 right=8.
+    if (!maximized) {
+        int edge = 0;
+        if (ptr_y < 6) edge |= 1;
+        if (ptr_y >= win_h - 6) edge |= 2;
+        if (ptr_x < 6) edge |= 4;
+        if (ptr_x >= win_w - 6) edge |= 8;
+        if (edge) {
+            xdg_toplevel_resize(xdg_toplevel, seat, s, edge);
+            return;
+        }
+    }
+    if (ptr_y < 40 && !maximized) {
+        xdg_toplevel_move(xdg_toplevel, seat, s);
+        return;
+    }
+    push_ev(EV_CLICK, ptr_x, ptr_y);
 }
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t val) {
     if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
