@@ -2,10 +2,58 @@
 
 A lightweight web browser written in [Tok](https://github.com/Erinsahootie/tok-lang),
 painted by tok-ui (`tokui.tok`/`font.tok`, vendored) into a Wayland
-wl_shm window. Pages are fetched with libcurl, parsed into readable
-blocks (headings, paragraphs, links, inputs, buttons — no JavaScript),
-and transpiled to a tok-ui scene. Text-first sites (Hacker News,
-Wikipedia, example.com) render well; JS bot-wall sites will not.
+wl_shm window.
+
+## The gist: essence rendering
+
+*Do you catch my drift? You get the gist.* — Erin, 2026-12-17
+
+> **As beautiful as possible, as light as possible.**
+> — the gist design motto
+
+Gist does not reproduce the page. It **re-renders the web to be
+less heavy but still look good**: strip the weight, keep the
+meaning and the beauty. A page arrives as hundreds of kilobytes
+of scripts, trackers, frameworks and layout machinery; what the
+reader actually came for is a title, some headings, paragraphs,
+links, lists, maybe a picture. Gist keeps that essence and
+renders it as a calm, reader-grade document in the house style
+(Pluto palette, Tok Mono feel, 760px measure, left-aligned,
+generous spacing).
+
+### Budgets (strict, by design)
+
+| Thing | Budget |
+|---|---|
+| Page HTML | 512 KiB fetched, rest truncated |
+| JavaScript | none — never fetched, never run |
+| CSS / fonts / trackers | none — dropped unread |
+| Images | max 10 per page, 2 MiB each, 6 MiB total, downscaled to ≤760px wide |
+| Video / audio | poster + labelled placeholder link, no playback |
+| Blocks painted | only what fits the window (scroll moves the window) |
+| Whole browser | one Tok program + two small C shims, ~430 KB binary |
+
+### Deliberately dropped, and why
+
+- **Scripts, styles, nav, footers, iframes, SVG** — weight without
+  meaning for a reader. (SVG images get an alt-text placeholder;
+  the decoder is stb_image, raster only.)
+- **The site's layout** — columns, sidebars, popups, cookie walls.
+  One column, our typography, every site reads the same calm way.
+- **Autoplay media** — a poster and a link you choose to follow
+  beats a video that starts itself.
+- **Failed images** — alt text in a placeholder card, never a
+  broken-image hole or a hang.
+
+What is kept: title and heading hierarchy, paragraphs with
+strong/em emphasis, links (Pluto blue, clickable), bullet and
+numbered lists, blockquotes, rules, code blocks, basic tables,
+forms (inputs/buttons), images with captions, media posters.
+Entities are decoded; relative URLs resolve against the page.
+
+Text-first sites (Hacker News, Wikipedia, example.com, articles)
+render well. JS bot-wall sites will show their challenge page —
+that is the honest essence of what they sent.
 
 ## Build (Debian 13)
 
@@ -22,20 +70,42 @@ wayland-scanner private-code \
   build/xdg-shell-protocol.c
 python3 /path/to/tok-lang/tokc.py main.tok --target x86_64 -o build/browser.s
 clang -I build build/browser.s build/xdg-shell-protocol.c \
-  wayland_shm_shim.c curl_shim.c -o build/browser \
+  wayland_shm_shim.c curl_shim.c image_shim.c -o build/browser \
   $(pkg-config --cflags --libs wayland-client xkbcommon libcurl) -lm
 ./build/browser            # or ./build/browser https://news.ycombinator.com
 ```
 
+## Test
+
+```sh
+# image fixture (any PNG; decoder downscales to 760px wide PAM)
+python3 -c "from PIL import Image; Image.new('RGB',(800,400),(200,40,40)).save('/tmp/gist-test.png')"
+# decode it with the shim via a tiny driver, or reuse an existing
+# /tmp/gist-test-img.pam produced the same way, then:
+python3 /path/to/tok-lang/tokc.py tests/render_harness.tok \
+  --target x86_64 --exe -o /tmp/harness && /tmp/harness.elf
+```
+
+The harness parses an article-like page (headings, lists, quote,
+table, images, video/audio), emits the tok-ui scene, compiles it,
+and asserts formatting/media nodes, image scaling, alt fallback,
+and zero leaf overlaps.
+
 ## Layout
 
-- `main.tok` — browser state, event loop, history, tokui wrappers
-- `gist_parse.tok` — HTML → blocks (entities decoded, script/style/nav skipped)
-- `gist_transpile.tok` — blocks → tok-ui scene (fit-to-window, left-aligned)
+- `main.tok` — browser state, event loop, history, URL resolution,
+  budgeted image fetch, tokui wrappers
+- `gist_parse.tok` — HTML → essence blocks (entities decoded,
+  script/style/nav/svg dropped)
+- `gist_transpile.tok` — blocks → tok-ui scene (reader typography,
+  fit-to-window, no overlap)
 - `gist_types.tok` — node/doc types
 - `wayland_shm_shim.c` — Wayland host: window, input, present
 - `curl_shim.c` — libcurl fetch
-- `tokui.tok`, `font.tok` — vendored tok-ui
+- `image_shim.c` — image decode/scale to PAM via vendored
+  `third_party/stb_image.h` (public domain / MIT, license in file)
+- `tokui.tok`, `font.tok` — vendored tok-ui (one local tweak:
+  `primary`/`bold` labels paint Pluto accent / tok-ui purple)
 
 Window controls (minimize / maximize / close, top-right), titlebar
 drag, and edge resize are handled in the Wayland shim, hit-tested

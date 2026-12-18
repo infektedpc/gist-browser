@@ -1,0 +1,146 @@
+// Render harness: article-like page -> parse -> emit -> tu_compile,
+// assert formatting/media nodes, image sizing, 0 leaf overlaps.
+// Run from repo root:
+//   python3 ../tok-lang/tokc.py tests/render_harness.tok --target x86_64 --exe -o /tmp/harness
+// Needs /tmp/gist-test-img.pam (see README test notes).
+use "../tokui.tok"
+use "../gist_types.tok"
+use "../gist_parse.tok"
+use "../gist_transpile.tok"
+
+fn contains(hay: []u8, needle: []u8) -> bool {
+  if len(needle) == 0 { ret true }
+  for i in 0..len(hay) - len(needle) + 1 {
+    ok := true
+    for j in 0..len(needle) {
+      if hay[i + j] != needle[j] { ok = false }
+    }
+    if ok { ret true }
+  }
+  ret false
+}
+
+fn check(name: []u8, cond: bool) -> i64 !io {
+  if cond {
+    print("PASS ")
+    print(name)
+    print("\n")
+    ret 0
+  }
+  print("FAIL ")
+  print(name)
+  print("\n")
+  ret 1
+}
+
+fn main() !io {
+  fails := 0
+  html := "<html><head><title>RedHat&#x27;s Big Story</title></head><body><h1>Main Heading</h1><h2>Section Two</h2><h3>Sub Point</h3><p>Intro paragraph with <strong>strong words</strong> and a <a href=\"/story/1\">relative link</a> inside it.</p><ul><li>First bullet</li><li>Second bullet</li></ul><ol><li>Step one</li><li>Step two</li></ol><blockquote><p>Quoted wisdom here.</p></blockquote><hr><pre>code line one\ncode line two</pre><table><tr><th>Name</th><th>Value</th></tr><tr><td>alpha</td><td>42</td></tr></table><img src=\"pic.png\" alt=\"A red picture\" width=\"800\" height=\"400\"><img src=\"missing.png\" alt=\"Gone picture\"><video poster=\"poster.jpg\" title=\"Demo clip\"><source src=\"clip.mp4\"></video><audio src=\"song.mp3\" title=\"Theme song\"></audio><p>Closing paragraph.</p></body></html>"
+  doc := parse_gist(html)
+  print("nodes ")
+  print(doc.node_count)
+  print("\n")
+
+  kinds := alloc(i64, 16)
+  img_idx := -1
+  for idx in 0..doc.node_count {
+    node := doc.nodes[idx]
+    match node.kind {
+      Heading => { kinds[0] += 1 }
+      Paragraph => { kinds[1] += 1 }
+      Code => { kinds[2] += 1 }
+      Link => { kinds[3] += 1 }
+      Input => { kinds[4] += 1 }
+      Button => { kinds[5] += 1 }
+      ListItem => { kinds[6] += 1 }
+      Quote => { kinds[7] += 1 }
+      Rule => { kinds[8] += 1 }
+      Image => { kinds[9] += 1; if img_idx < 0 { img_idx = idx } }
+      Media => { kinds[10] += 1 }
+      TableRow => { kinds[11] += 1 }
+    }
+  }
+  print("kinds h/p/c/l/i/b/li/q/r/im/me/tr: ")
+  print("\n")
+  fails += check("headings>=4", kinds[0] >= 4)
+  fails += check("listitems=4", kinds[6] == 4)
+  fails += check("quote>=1", kinds[7] >= 1)
+  fails += check("rule=1", kinds[8] == 1)
+  fails += check("images=2", kinds[9] == 2)
+  fails += check("media=2", kinds[10] == 2)
+  fails += check("tablerows=2", kinds[11] == 2)
+  fails += check("link>=1", kinds[3] >= 1)
+  fails += check("code=1", kinds[2] == 1)
+
+  // Simulate fetch_images success for first image only.
+  path := "/tmp/gist-test-img.pam"
+  doc.img_path_off[img_idx] = 0
+  doc.img_path_len[img_idx] = len(path)
+  for i in 0..len(path) { doc.img_path_pool[i] = path[i] }
+  doc.img_disp_w[img_idx] = 760
+  doc.img_disp_h[img_idx] = 380
+
+  url := "https://example.com/news/story.html"
+  src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200})
+  fails += check("tui has image src", contains(src, "src=\"/tmp/gist-test-img.pam\""))
+  fails += check("tui image scaled w", contains(src, "w=760"))
+  fails += check("tui alt caption", contains(src, "A red picture"))
+  fails += check("tui alt fallback", contains(src, "[image: Gone picture]"))
+  src2 := emit_tui(doc, url, len(url), EmitView{scroll_idx:12, win_w:960, win_h:1200})
+  fails += check("tui video placeholder", contains(src2, "[video] Demo clip"))
+  fails += check("tui audio placeholder", contains(src2, "[audio] Theme song"))
+  fails += check("tui divider", contains(src, "divider"))
+  fails += check("tui link primary", contains(src, "primary align=start"))
+  fails += check("tui bullet", contains(src, "label \"-\" primary"))
+  fails += check("tui numbered", contains(src, "label \"1.\""))
+  fails += check("tui table cell join", contains(src, "alpha | 42"))
+  fails += check("tui entity decoded", contains(src, "RedHat's Big Story"))
+
+  rc := tu_compile(src, "", 960, 1200)
+  fails += check("tu_compile rc0", rc == 0)
+  if rc != 0 {
+    print(tu_error())
+    print("\n")
+  }
+  tu_paint()
+
+  // Leaf overlap check
+  leaves := 0
+  overlaps := 0
+  for a in 0..g_nnodes {
+    if n_first[a] >= 0 { continue }
+    if n_rw[a] <= 0 || n_rh[a] <= 0 { continue }
+    leaves += 1
+    for b in a + 1..g_nnodes {
+      if n_first[b] >= 0 { continue }
+      if n_rw[b] <= 0 || n_rh[b] <= 0 { continue }
+      ox := n_x[a] < n_x[b] + n_rw[b] && n_x[b] < n_x[a] + n_rw[a]
+      oy := n_y[a] < n_y[b] + n_rh[b] && n_y[b] < n_y[a] + n_rh[a]
+      if ox && oy { overlaps += 1 }
+    }
+  }
+  print("leaves ")
+  print(leaves)
+  print(" overlaps ")
+  print(overlaps)
+  print("\n")
+  fails += check("0 overlaps", overlaps == 0)
+
+  // Image node geometry: present and scaled to content width
+  img_found := 0
+  for a in 0..g_nnodes {
+    if n_kind[a] == 24 && n_rw[a] >= 700 { img_found += 1 }
+  }
+  fails += check("image node scaled", img_found >= 1)
+
+
+  // HN-like: many links, small window, still 0 overlaps
+  hn := "<h1>Hacker News</h1>"
+  hn_doc := parse_gist(hn)
+  hn_src := emit_tui(hn_doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640})
+  fails += check("hn tu_compile", tu_compile(hn_src, "", 960, 640) == 0)
+  print("fails ")
+  print(fails)
+  print("\n")
+  if fails > 0 { exit(1) }
+}

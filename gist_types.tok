@@ -5,15 +5,29 @@ enum NodeKind {
   Link,
   Input,
   Button,
+  ListItem,
+  Quote,
+  Rule,
+  Image,
+  Media,
+  TableRow,
 }
 
 struct GistNode {
   kind: NodeKind,
   text_off: i64,
   text_len: i64,
-  target_off: i64,   // href for Link, field name for Input, form action for Button
+  target_off: i64,   // href for Link/Media, src for Image, field name for Input, form action for Button
   target_len: i64,
   form_id: i64,
+  // Heading: 0=title, 1..6 = h1..h6. Paragraph/TableRow: style flags
+  // (1=strong/header, 2=em). ListItem: depth*1000 + number (0=bullet).
+  // Media: 1=video, 2=audio.
+  level: i64,
+  aux_off: i64,      // poster URL for Media
+  aux_len: i64,
+  img_w: i64,        // declared width attr for Image, 0 = unknown
+  img_h: i64,        // declared height attr for Image, 0 = unknown
 }
 
 struct GistDoc {
@@ -21,4 +35,11 @@ struct GistDoc {
   pool_len: i64,
   nodes: []GistNode,
   node_count: i64,
+  // Fetched+decoded image files, indexed by node index (-1 = none).
+  // Paths live in img_path_pool; img_disp_w/h are decoded pixel size.
+  img_path_pool: []u8,
+  img_path_off: []i64,
+  img_path_len: []i64,
+  img_disp_w: []i64,
+  img_disp_h: []i64,
 }

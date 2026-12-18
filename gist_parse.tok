@@ -211,10 +211,28 @@ fn extract_attr_to_pool(a:AttrArgs) -> i64 {
   ret pool_off
 }
 
+// Parse a non-negative integer pool slice (width/height attrs).
+fn pool_int(pool: []u8, off: i64, count: i64) -> i64 {
+  v := 0
+  seen := false
+  for i in 0..count {
+    c := pool[off + i]
+    if c >= 48 && c <= 57 {
+      v = v * 10 + i64(c - 48)
+      seen = true
+      if v > 100000 { ret 0 }
+    } else if seen {
+      break
+    }
+  }
+  if !seen { ret 0 }
+  ret v
+}
+
 fn parse_gist(html: []u8) -> GistDoc {
   hlen := len(html)
   max_nodes := 2048
-  pool := alloc(u8, hlen + 64)
+  pool := alloc(u8, hlen + hlen / 4 + 8192)
   nodes := alloc(GistNode, max_nodes)
   attr_len_slot := alloc(i64, 1)
 
@@ -226,6 +244,7 @@ fn parse_gist(html: []u8) -> GistDoc {
   in_code := false
   in_block := false
   cur_kind := NodeKind.Paragraph
+  cur_level := 0
   block_start := 0
   cur_target_off := 0
   cur_target_len := 0
@@ -233,6 +252,14 @@ fn parse_gist(html: []u8) -> GistDoc {
   next_form_id := 1
   active_form_action_off := 0
   active_form_action_len := 0
+  // Formatting state
+  quote_depth := 0
+  list_depth := 0
+  ol_counters := alloc(i64, 16)
+  ol_flags := alloc(i64, 16)
+  in_table_row := false
+  row_header := false
+  media_node := -1
 
   for i < hlen {
     c := html[i]
@@ -243,7 +270,6 @@ fn parse_gist(html: []u8) -> GistDoc {
         tag_end += 1
       }
 
-      // Skip HTML comments <!-- ... -->
       if i + 3 < hlen && html[i + 1] == 33 && html[i + 2] == 45 && html[i + 3] == 45 {
         for i + 2 < hlen {
           if html[i] == 45 && html[i + 1] == 45 && html[i + 2] == 62 {
@@ -261,16 +287,17 @@ fn parse_gist(html: []u8) -> GistDoc {
         tag_pos = i + 2
       }
 
-      // Noise subtree open/close
       if match_tag_name(html, tag_pos, "script")
         || match_tag_name(html, tag_pos, "style")
         || match_tag_name(html, tag_pos, "svg")
         || match_tag_name(html, tag_pos, "nav")
-        || match_tag_name(html, tag_pos, "footer") {
+        || match_tag_name(html, tag_pos, "footer")
+        || match_tag_name(html, tag_pos, "noscript")
+        || match_tag_name(html, tag_pos, "iframe")
+        || match_tag_name(html, tag_pos, "select")
+        || match_tag_name(html, tag_pos, "textarea") {
         if is_closing {
-          if skip_depth > 0 {
-            skip_depth -= 1
-          }
+          if skip_depth > 0 { skip_depth -= 1 }
         } else {
           skip_depth += 1
         }
@@ -283,8 +310,51 @@ fn parse_gist(html: []u8) -> GistDoc {
         continue
       }
 
-      // Flush pending text run before switching element state
-      if in_block && p_off > block_start && n_cnt < max_nodes {
+      // Inline formatting: note it, don't break the block.
+      if match_tag_name(html, tag_pos, "strong") || match_tag_name(html, tag_pos, "b") {
+        if in_block && !is_closing && cur_level - (cur_level / 2) * 2 == 0 { cur_level += 1 }
+        i = tag_end + 1
+        continue
+      }
+      if match_tag_name(html, tag_pos, "em") || match_tag_name(html, tag_pos, "i") {
+        if in_block && !is_closing && (cur_level / 2) - (cur_level / 4) * 2 == 0 { cur_level += 2 }
+        i = tag_end + 1
+        continue
+      }
+      if match_tag_name(html, tag_pos, "span") || match_tag_name(html, tag_pos, "u")
+        || match_tag_name(html, tag_pos, "small") || match_tag_name(html, tag_pos, "sub")
+        || match_tag_name(html, tag_pos, "sup") || match_tag_name(html, tag_pos, "font")
+        || match_tag_name(html, tag_pos, "label") || match_tag_name(html, tag_pos, "abbr")
+        || match_tag_name(html, tag_pos, "mark") || match_tag_name(html, tag_pos, "time") {
+        i = tag_end + 1
+        continue
+      }
+      // Inline <code> inside a paragraph stays inline; <pre> is a block.
+      if match_tag_name(html, tag_pos, "code") && !in_code {
+        if in_block && !is_closing {
+          pool[p_off] = 96
+          p_off += 1
+        }
+        if in_block && is_closing {
+          pool[p_off] = 96
+          p_off += 1
+        }
+        i = tag_end + 1
+        continue
+      }
+      if match_tag_name(html, tag_pos, "br") {
+        if in_block && p_off > block_start && pool[p_off - 1] != 32 {
+          pool[p_off] = 32
+          p_off += 1
+        }
+        i = tag_end + 1
+        continue
+      }
+
+      // Flush pending text run before switching element state.
+      // Table cells are the exception: they accumulate into the row.
+      is_cell := match_tag_name(html, tag_pos, "td") || match_tag_name(html, tag_pos, "th")
+      if in_block && p_off > block_start && n_cnt < max_nodes && !is_cell {
         nodes[n_cnt] = GistNode {
           kind: cur_kind,
           text_off: block_start,
@@ -292,22 +362,39 @@ fn parse_gist(html: []u8) -> GistDoc {
           target_off: cur_target_off,
           target_len: cur_target_len,
           form_id: cur_form_id,
+          level: cur_level,
+          aux_off: 0,
+          aux_len: 0,
+          img_w: 0,
+          img_h: 0,
         }
         n_cnt += 1
         in_block = false
         cur_target_off = 0
         cur_target_len = 0
+        cur_level = 0
       }
 
       if is_closing {
-        if match_tag_name(html, tag_pos, "pre") || match_tag_name(html, tag_pos, "code") {
+        if match_tag_name(html, tag_pos, "pre") {
           in_code = false
         } else if match_tag_name(html, tag_pos, "form") {
           cur_form_id = 0
           active_form_action_off = 0
           active_form_action_len = 0
+        } else if match_tag_name(html, tag_pos, "blockquote") {
+          if quote_depth > 0 { quote_depth -= 1 }
+        } else if match_tag_name(html, tag_pos, "ul") || match_tag_name(html, tag_pos, "ol") {
+          if list_depth > 0 { list_depth -= 1 }
+        } else if match_tag_name(html, tag_pos, "tr") {
+          in_table_row = false
+        } else if match_tag_name(html, tag_pos, "video") || match_tag_name(html, tag_pos, "audio") {
+          media_node = -1
         }
-        cur_kind = NodeKind.Paragraph
+        if !is_cell {
+          cur_kind = NodeKind.Paragraph
+          cur_level = 0
+        }
       } else {
         if match_tag_name(html, tag_pos, "form") {
           cur_form_id = next_form_id
@@ -315,17 +402,139 @@ fn parse_gist(html: []u8) -> GistDoc {
           active_form_action_off = p_off
           p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"action", pool:pool, pool_off:p_off, out_len:attr_len_slot})
           active_form_action_len = attr_len_slot[0]
-        } else if match_tag_name(html, tag_pos, "h1")
-          || match_tag_name(html, tag_pos, "h2")
-          || match_tag_name(html, tag_pos, "h3") {
+        } else if match_tag_name(html, tag_pos, "title") {
           cur_kind = NodeKind.Heading
+          cur_level = 0
           block_start = p_off
           in_block = true
-        } else if match_tag_name(html, tag_pos, "pre") || match_tag_name(html, tag_pos, "code") {
+        } else if match_tag_name(html, tag_pos, "h1") || match_tag_name(html, tag_pos, "h2")
+          || match_tag_name(html, tag_pos, "h3") || match_tag_name(html, tag_pos, "h4")
+          || match_tag_name(html, tag_pos, "h5") || match_tag_name(html, tag_pos, "h6") {
+          cur_kind = NodeKind.Heading
+          cur_level = i64(html[tag_pos + 1] - 48)
+          block_start = p_off
+          in_block = true
+        } else if match_tag_name(html, tag_pos, "pre") {
           cur_kind = NodeKind.Code
           in_code = true
           block_start = p_off
           in_block = true
+        } else if match_tag_name(html, tag_pos, "blockquote") {
+          quote_depth += 1
+          cur_kind = NodeKind.Quote
+          block_start = p_off
+          in_block = true
+        } else if match_tag_name(html, tag_pos, "ul") || match_tag_name(html, tag_pos, "ol") {
+          if list_depth < 16 {
+            ol_flags[list_depth] = 0
+            if match_tag_name(html, tag_pos, "ol") { ol_flags[list_depth] = 1 }
+            ol_counters[list_depth] = 0
+            list_depth += 1
+          }
+        } else if match_tag_name(html, tag_pos, "li") {
+          cur_kind = NodeKind.ListItem
+          num := 0
+          depth := list_depth
+          if depth < 1 { depth = 1 }
+          if list_depth >= 1 && ol_flags[list_depth - 1] == 1 {
+            ol_counters[list_depth - 1] += 1
+            num = ol_counters[list_depth - 1]
+          }
+          cur_level = (depth - 1) * 1000 + num
+          block_start = p_off
+          in_block = true
+        } else if match_tag_name(html, tag_pos, "hr") {
+          if n_cnt < max_nodes {
+            nodes[n_cnt] = GistNode {
+              kind: NodeKind.Rule, text_off: p_off, text_len: 0,
+              target_off: 0, target_len: 0, form_id: 0,
+              level: 0, aux_off: 0, aux_len: 0, img_w: 0, img_h: 0,
+            }
+            n_cnt += 1
+          }
+        } else if match_tag_name(html, tag_pos, "img") {
+          if n_cnt < max_nodes {
+            src_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"src", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            src_len := attr_len_slot[0]
+            if src_len == 0 {
+              src_off = p_off
+              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"data-src", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              src_len = attr_len_slot[0]
+            }
+            alt_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"alt", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            alt_len := attr_len_slot[0]
+            w_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"width", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            decl_w := pool_int(pool, w_off, attr_len_slot[0])
+            h_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"height", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            decl_h := pool_int(pool, h_off, attr_len_slot[0])
+            if src_len > 0 {
+              nodes[n_cnt] = GistNode {
+                kind: NodeKind.Image, text_off: alt_off, text_len: alt_len,
+                target_off: src_off, target_len: src_len, form_id: 0,
+                level: 0, aux_off: 0, aux_len: 0, img_w: decl_w, img_h: decl_h,
+              }
+              n_cnt += 1
+            }
+          }
+        } else if match_tag_name(html, tag_pos, "video") || match_tag_name(html, tag_pos, "audio") {
+          if n_cnt < max_nodes {
+            is_video := match_tag_name(html, tag_pos, "video")
+            src_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"src", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            src_len := attr_len_slot[0]
+            poster_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"poster", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            poster_len := attr_len_slot[0]
+            label_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"title", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            label_len := attr_len_slot[0]
+            lvl := 2
+            if is_video { lvl = 1 }
+            nodes[n_cnt] = GistNode {
+              kind: NodeKind.Media, text_off: label_off, text_len: label_len,
+              target_off: src_off, target_len: src_len, form_id: 0,
+              level: lvl, aux_off: poster_off, aux_len: poster_len, img_w: 0, img_h: 0,
+            }
+            media_node = n_cnt
+            n_cnt += 1
+          }
+        } else if match_tag_name(html, tag_pos, "source") {
+          if media_node >= 0 && nodes[media_node].target_len == 0 {
+            src_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"src", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            nodes[media_node].target_off = src_off
+            nodes[media_node].target_len = attr_len_slot[0]
+          }
+        } else if match_tag_name(html, tag_pos, "table") {
+          // rows handled below
+        } else if match_tag_name(html, tag_pos, "tr") {
+          in_table_row = true
+          row_header = false
+          cur_kind = NodeKind.TableRow
+          cur_level = 0
+          block_start = p_off
+          in_block = true
+        } else if is_cell {
+          if !in_table_row {
+            in_table_row = true
+            cur_kind = NodeKind.TableRow
+            block_start = p_off
+            in_block = true
+          }
+          if match_tag_name(html, tag_pos, "th") {
+            row_header = true
+            cur_level = 1
+          }
+          if p_off > block_start {
+            pool[p_off] = 32
+            pool[p_off + 1] = 124
+            pool[p_off + 2] = 32
+            p_off += 3
+          }
         } else if match_tag_name(html, tag_pos, "a") {
           cur_target_off = p_off
           p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"href", pool:pool, pool_off:p_off, out_len:attr_len_slot})
@@ -338,18 +547,13 @@ fn parse_gist(html: []u8) -> GistDoc {
             name_off := p_off
             p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"name", pool:pool, pool_off:p_off, out_len:attr_len_slot})
             name_len := attr_len_slot[0]
-
             ph_off := p_off
             p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"placeholder", pool:pool, pool_off:p_off, out_len:attr_len_slot})
             ph_len := attr_len_slot[0]
-
             nodes[n_cnt] = GistNode {
-              kind: NodeKind.Input,
-              text_off: ph_off,
-              text_len: ph_len,
-              target_off: name_off,
-              target_len: name_len,
-              form_id: cur_form_id,
+              kind: NodeKind.Input, text_off: ph_off, text_len: ph_len,
+              target_off: name_off, target_len: name_len, form_id: cur_form_id,
+              level: 0, aux_off: 0, aux_len: 0, img_w: 0, img_h: 0,
             }
             n_cnt += 1
           }
@@ -359,11 +563,21 @@ fn parse_gist(html: []u8) -> GistDoc {
           cur_target_len = active_form_action_len
           block_start = p_off
           in_block = true
-        } else if match_tag_name(html, tag_pos, "p")
-          || match_tag_name(html, tag_pos, "li")
-          || match_tag_name(html, tag_pos, "div")
-          || match_tag_name(html, tag_pos, "br") {
-          cur_kind = NodeKind.Paragraph
+        } else if match_tag_name(html, tag_pos, "p") || match_tag_name(html, tag_pos, "div")
+          || match_tag_name(html, tag_pos, "section") || match_tag_name(html, tag_pos, "article")
+          || match_tag_name(html, tag_pos, "main") || match_tag_name(html, tag_pos, "header")
+          || match_tag_name(html, tag_pos, "aside") || match_tag_name(html, tag_pos, "figure")
+          || match_tag_name(html, tag_pos, "figcaption") || match_tag_name(html, tag_pos, "caption")
+          || match_tag_name(html, tag_pos, "dt") || match_tag_name(html, tag_pos, "dd")
+          || match_tag_name(html, tag_pos, "summary") || match_tag_name(html, tag_pos, "address") {
+          if quote_depth > 0 {
+            cur_kind = NodeKind.Quote
+          } else {
+            cur_kind = NodeKind.Paragraph
+          }
+          if match_tag_name(html, tag_pos, "figcaption") || match_tag_name(html, tag_pos, "caption") {
+            cur_level = 2
+          }
           block_start = p_off
           in_block = true
         }
@@ -373,7 +587,11 @@ fn parse_gist(html: []u8) -> GistDoc {
     } else {
       if skip_depth == 0 {
         if !in_block {
-          cur_kind = NodeKind.Paragraph
+          if quote_depth > 0 {
+            cur_kind = NodeKind.Quote
+          } else {
+            cur_kind = NodeKind.Paragraph
+          }
           block_start = p_off
           in_block = true
         }
@@ -384,7 +602,7 @@ fn parse_gist(html: []u8) -> GistDoc {
             p_off += 1
           }
           i += 1
-        } else if c == 38 { // '&' HTML entities
+        } else if c == 38 {
           ent := entity_at(html, i)
           if ent >= 0 {
             pool[p_off] = u8(ent - (ent / 256) * 256)
@@ -414,8 +632,21 @@ fn parse_gist(html: []u8) -> GistDoc {
       target_off: cur_target_off,
       target_len: cur_target_len,
       form_id: cur_form_id,
+      level: cur_level,
+      aux_off: 0,
+      aux_len: 0,
+      img_w: 0,
+      img_h: 0,
     }
     n_cnt += 1
+  }
+
+  img_path_off := alloc(i64, max_nodes)
+  img_path_len := alloc(i64, max_nodes)
+  img_disp_w := alloc(i64, max_nodes)
+  img_disp_h := alloc(i64, max_nodes)
+  for k in 0..max_nodes {
+    img_path_off[k] = -1
   }
 
   ret GistDoc {
@@ -423,5 +654,10 @@ fn parse_gist(html: []u8) -> GistDoc {
     pool_len: p_off,
     nodes: nodes,
     node_count: n_cnt,
+    img_path_pool: alloc(u8, 8192),
+    img_path_off: img_path_off,
+    img_path_len: img_path_len,
+    img_disp_w: img_disp_w,
+    img_disp_h: img_disp_h,
   }
 }

@@ -13,13 +13,23 @@ extern fn wl_host_poll_event(out_ev: []i64) -> i64
 extern fn wl_host_shutdown() -> i64
 
 extern fn gist_http_fetch(url: []u8, post_body: []u8, out_buf: []u8) -> i64
+extern fn gist_decode_image(data: []u8, out: []u8, max_w: i64) -> i64
 
 fn fetch_page(url_buf: []u8, url_len: i64, post_body: []u8) -> ![]u8 !io {
+  ret fetch_capped(FetchArgs{url_buf:url_buf, url_len:url_len, post_body:post_body, cap:524288})
+}
+
+struct FetchArgs { url_buf: []u8, url_len: i64, post_body: []u8, cap: i64 }
+fn fetch_capped(a: FetchArgs) -> ![]u8 !io {
+  url_buf := a.url_buf
+  url_len := a.url_len
+  post_body := a.post_body
+  cap := a.cap
   c_url := alloc(u8, url_len + 1)
   copy_bytes(CopyArgs{dst:c_url, dst_off:0, src:url_buf, src_off:0, count:url_len})
   c_url[url_len] = 0
 
-  raw := alloc(u8, 524288) // 512 KiB arena buffer
+  raw := alloc(u8, cap)
   n := gist_http_fetch(c_url, post_body, raw)
   if n < 0 {
     ret err(n)
@@ -86,40 +96,18 @@ fn load_history(st: BrowserState, slot: i64) -> BrowserState {
   ret next
 }
 
-// Resolves absolute ("https://...") or root-relative ("/path") href into url_buf
+// Resolves href against current URL (absolute, //host, /path, relative)
 fn apply_href(st: BrowserState, pool: []u8, href_off: i64, href_len: i64) -> BrowserState {
   next := st
-  if href_len <= 0 {
-    ret next
-  }
-  // Check for "http://" or "https://"
-  if href_len >= 7 && pool[href_off] == 104 && pool[href_off + 1] == 116 && pool[href_off + 2] == 116 && pool[href_off + 3] == 112 {
-    n := href_len
-    if n > 511 { n = 511 }
-    copy_bytes(CopyArgs{dst:next.url_buf, dst_off:0, src:pool, src_off:href_off, count:n})
-    next.url_len = n
-    ret push_history(next)
-  }
-  // Root-relative path ("/...") -> keep scheme + host from current url_buf
-  if pool[href_off] == 47 {
-    slashes := 0
-    origin_end := next.url_len
-    for i in 0..next.url_len {
-      if next.url_buf[i] == 47 {
-        slashes += 1
-        if slashes == 3 {
-          origin_end = i
-          break
-        }
-      }
-    }
-    n := href_len
-    if origin_end + n > 511 { n = 511 - origin_end }
-    copy_bytes(CopyArgs{dst:next.url_buf, dst_off:origin_end, src:pool, src_off:href_off, count:n})
-    next.url_len = origin_end + n
-    ret push_history(next)
-  }
-  ret next
+  if href_len <= 0 { ret next }
+  href := sub(pool, href_off, href_off + href_len)
+  url := resolve_url(next.url_buf, next.url_len, href)
+  if len(url) == 0 { ret next }
+  n := len(url)
+  if n > 511 { n = 511 }
+  copy_bytes(CopyArgs{dst:next.url_buf, dst_off:0, src:url, src_off:0, count:n})
+  next.url_len = n
+  ret push_history(next)
 }
 
 fn parse_trailing_int(s: []u8, start: i64) -> i64 {
@@ -157,6 +145,174 @@ fn str_eq(a: []u8, b: []u8) -> bool {
 // ============================================================================
 // 4. Main Loop: Startup -> Navigation -> Render/Scroll/Resize
 // ============================================================================
+
+
+// Resolve href/src against the page URL. Handles absolute,
+// protocol-relative (//host), root-relative (/path), query/fragment
+// and plain relative paths (merged into the page's directory).
+// Returns a fresh slice, empty for non-http schemes (mailto:, data:,
+// javascript:, tel:) so callers can skip them honestly.
+fn resolve_url(base: []u8, base_len: i64, href: []u8) -> []u8 {
+  hlen := len(href)
+  if hlen == 0 { ret "" }
+  // Strip fragment for navigation/fetch purposes
+  end := hlen
+  for i in 0..hlen {
+    if href[i] == 35 { end = i; break }
+  }
+  if end == 0 { ret "" }
+  h := sub(href, 0, end)
+  // Absolute http(s)
+  if starts_with(h, "http://") || starts_with(h, "https://") {
+    ret h
+  }
+  // Other schemes: contains ':' before any '/'
+  for i in 0..len(h) {
+    if h[i] == 47 { break }
+    if h[i] == 58 { ret "" }
+  }
+  // Origin of base: scheme://host
+  slashes := 0
+  origin_end := base_len
+  for i in 0..base_len {
+    if base[i] == 47 {
+      slashes += 1
+      if slashes == 3 { origin_end = i; break }
+    }
+  }
+  out := alloc(u8, base_len + len(h) + 8)
+  if len(h) >= 2 && h[0] == 47 && h[1] == 47 {
+    // protocol-relative: keep base scheme
+    colon := 0
+    for i in 0..base_len {
+      if base[i] == 58 { colon = i; break }
+    }
+    p := copy_bytes(CopyArgs{dst:out, dst_off:0, src:base, src_off:0, count:colon + 1})
+    p = copy_bytes(CopyArgs{dst:out, dst_off:p, src:h, src_off:0, count:len(h)})
+    ret sub(out, 0, p)
+  }
+  if h[0] == 47 {
+    p := copy_bytes(CopyArgs{dst:out, dst_off:0, src:base, src_off:0, count:origin_end})
+    p = copy_bytes(CopyArgs{dst:out, dst_off:p, src:h, src_off:0, count:len(h)})
+    ret sub(out, 0, p)
+  }
+  // Relative: merge into base directory (up to last '/')
+  dir_end := origin_end
+  for i in 0..base_len {
+    if base[i] == 47 && i >= origin_end { dir_end = i + 1 }
+  }
+  if dir_end == origin_end {
+    p := copy_bytes(CopyArgs{dst:out, dst_off:0, src:base, src_off:0, count:origin_end})
+    out[p] = 47
+    p += 1
+    p = copy_bytes(CopyArgs{dst:out, dst_off:p, src:h, src_off:0, count:len(h)})
+    ret sub(out, 0, p)
+  }
+  p := copy_bytes(CopyArgs{dst:out, dst_off:0, src:base, src_off:0, count:dir_end})
+  p = copy_bytes(CopyArgs{dst:out, dst_off:p, src:h, src_off:0, count:len(h)})
+  ret sub(out, 0, p)
+}
+
+// Fetch + decode page images (and media posters) into PAM files
+// tokui can paint. Budgeted so a page never hangs on media:
+// at most 10 images, 2 MiB each, 6 MiB total fetched.
+// Failures leave the alt-text placeholder in place.
+fn fetch_images(doc: GistDoc, base: []u8, base_len: i64) !io {
+  fetched := 0
+  total := 0
+  path_off := 0
+  for idx in 0..doc.node_count {
+    if fetched >= 10 || total >= 6291456 { break }
+    node := doc.nodes[idx]
+    src_off := -1
+    src_len := 0
+    match node.kind {
+      Image => {
+        src_off = node.target_off
+        src_len = node.target_len
+      }
+      Media => {
+        if node.aux_len > 0 {
+          src_off = node.aux_off
+          src_len = node.aux_len
+        }
+      }
+      Heading => {}
+      Paragraph => {}
+      Code => {}
+      Link => {}
+      Input => {}
+      Button => {}
+      ListItem => {}
+      Quote => {}
+      Rule => {}
+      TableRow => {}
+    }
+    if src_off < 0 || src_len == 0 { continue }
+    href := sub(doc.text_pool, src_off, src_off + src_len)
+    url := resolve_url(base, base_len, href)
+    if len(url) == 0 { continue }
+    // Skip SVG: stb_image cannot decode it, placeholder is honest.
+    if len(url) >= 4 && url[len(url) - 4] == 46 && url[len(url) - 3] == 115 {
+      continue
+    }
+    empty := alloc(u8, 1)
+    res := fetch_capped(FetchArgs{url_buf:url, url_len:len(url), post_body:sub(empty, 0, 0), cap:2097152})
+    match res {
+      Ok(bytes) => {
+        total += len(bytes)
+        pam := alloc(u8, 2097152)
+        packed := gist_decode_image(bytes, pam, 760)
+        if packed > 0 {
+          dw := packed / 4294967296
+          dh := packed - dw * 4294967296
+          // PAM length: scan header for ENDHDR\n, plus dw*dh*4
+          pam_len := 0
+          for i in 0..256 {
+            if pam[i] == 69 && pam[i + 1] == 78 && pam[i + 2] == 68 {
+              pam_len = i + 7 + dw * dh * 4
+              break
+            }
+          }
+          if pam_len > 0 {
+            path := alloc(u8, 64)
+            pre := "/tmp/gist-browser-img-"
+            pp := copy_bytes(CopyArgs{dst:path, dst_off:0, src:pre, src_off:0, count:len(pre)})
+            // node index as decimal
+            num := idx
+            digits := alloc(u8, 8)
+            nd := 0
+            if num == 0 { digits[0] = 48; nd = 1 }
+            for num > 0 {
+              digits[nd] = u8(48 + num - (num / 10) * 10)
+              nd += 1
+              num = num / 10
+            }
+            for k in 0..nd {
+              path[pp] = digits[nd - 1 - k]
+              pp += 1
+            }
+            ext := ".pam"
+            pp = copy_bytes(CopyArgs{dst:path, dst_off:pp, src:ext, src_off:0, count:len(ext)})
+            path_slice := sub(path, 0, pp)
+            if writefile(path_slice, sub(pam, 0, pam_len)) {
+              doc.img_path_off[idx] = path_off
+              doc.img_path_len[idx] = pp
+              copy_bytes(CopyArgs{dst:doc.img_path_pool, dst_off:path_off, src:path, src_off:0, count:pp})
+              path_off += pp
+              doc.img_disp_w[idx] = dw
+              doc.img_disp_h[idx] = dh
+              fetched += 1
+            }
+          }
+        }
+      }
+      Err(msg) => {
+        // placeholder stays
+      }
+    }
+  }
+}
 
 fn main() !io {
   // 1. STARTUP: Persistent allocations BEFORE page_mark
@@ -202,6 +358,11 @@ fn main() !io {
     pool_len: 0,
     nodes: alloc(GistNode, 1),
     node_count: 0,
+    img_path_pool: alloc(u8, 1),
+    img_path_off: alloc(i64, 1),
+    img_path_len: alloc(i64, 1),
+    img_disp_w: alloc(i64, 1),
+    img_disp_h: alloc(i64, 1),
   }
 
   ev := alloc(i64, 4)
@@ -218,6 +379,7 @@ fn main() !io {
       match res {
         Ok(html) => {
           active_doc = parse_gist(html)
+          fetch_images(active_doc, st.url_buf, st.url_len)
         }
         Err(msg) => {
           active_doc = parse_gist("<h1>Fetch Error</h1><p>Unable to load page.</p>")

@@ -1946,6 +1946,11 @@ fn text_y(node:i64, scale:i64) -> i64 {
   ret n_y[node] + (n_rh[node] - 7 * scale) / 2
 }
 fn label_col(node:i64) -> i64 {
+  // gist-browser vendored tweak: primary label = Pluto accent (links),
+  // bold label = tok-ui purple (strong/headings). Upstream tok-ui
+  // label_col only honours dim; keep in sync when re-vendoring.
+  if has_flag(node, F_PRIMARY) { ret C_ACCENT }
+  if has_flag(node, F_BOLD) { ret C_PURPLE }
   if has_flag(node, F_DIM) { ret C_DIM }
   ret C_TEXT
 }

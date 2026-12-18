@@ -97,41 +97,75 @@ fn trimmed_len(pool: []u8, off: i64, count: i64) -> i64 {
   ret hi - lo
 }
 
-// Estimated painted height of one block at the given text width.
-// tokui labels wrap at 12px/char, 18px/line; headings 18px/char,
-// 26px/line; buttons/inputs are 36px. Used to cap how many blocks
-// are emitted so the column never shrinks rows into overlap.
-fn block_est_h(kind: NodeKind, text_len: i64, text_w_px: i64) -> i64 {
-  match kind {
+// Display size for an image/media poster inside the content column.
+// Natural (decoded) size wins, then declared attrs, then 480x270.
+// Never wider than the column, never taller than 360.
+fn img_disp_size(node: GistNode, nat_w: i64, nat_h: i64, content_w: i64) -> i64 {
+  w := nat_w
+  h := nat_h
+  if w <= 0 { w = node.img_w }
+  if h <= 0 { h = node.img_h }
+  if w <= 0 { w = 480 }
+  if h <= 0 { h = w * 9 / 16 }
+  if w > content_w {
+    h = h * content_w / w
+    w = content_w
+  }
+  if h > 360 {
+    w = w * 360 / h
+    h = 360
+  }
+  if w < 16 { w = 16 }
+  if h < 16 { h = 16 }
+  ret w * 10000 + h
+}
+
+fn text_lines(text_len: i64, text_w_px: i64, char_px: i64) -> i64 {
+  cpl := text_w_px / char_px
+  if cpl < 8 { cpl = 8 }
+  lines := (text_len + cpl - 1) / cpl
+  if lines < 1 { lines = 1 }
+  ret lines
+}
+
+// Estimated painted height of one block. Used to cap how many
+// blocks are emitted so the column never shrinks rows into overlap.
+fn block_est_h(doc: GistDoc, idx: i64, text_w_px: i64) -> i64 {
+  node := doc.nodes[idx]
+  tlen := trimmed_len(doc.text_pool, node.text_off, node.text_len)
+  match node.kind {
     Heading => {
-      cpl := text_w_px / 18
-      if cpl < 8 { cpl = 8 }
-      lines := (text_len + cpl - 1) / cpl
-      if lines < 1 { lines = 1 }
-      ret lines * 26 + 10
+      if node.level <= 2 {
+        ret text_lines(tlen, text_w_px, 18) * 26 + 18
+      }
+      ret text_lines(tlen, text_w_px, 12) * 18 + 14
     }
-    Input => { ret 44 }
-    Button => { ret 44 }
-    Code => {
-      cpl := text_w_px / 12
-      if cpl < 8 { cpl = 8 }
-      lines := (text_len + cpl - 1) / cpl
-      if lines < 1 { lines = 1 }
-      ret lines * 18 + 24
+    Input => { ret 52 }
+    Button => { ret 52 }
+    Code => { ret text_lines(tlen, text_w_px - 24, 12) * 18 + 32 }
+    Paragraph => { ret text_lines(tlen, text_w_px, 12) * 18 + 12 }
+    Link => { ret text_lines(tlen + 2, text_w_px, 12) * 18 + 10 }
+    ListItem => { ret text_lines(tlen, text_w_px - 40, 12) * 18 + 8 }
+    Quote => { ret text_lines(tlen, text_w_px - 36, 12) * 18 + 20 }
+    Rule => { ret 25 }
+    TableRow => { ret text_lines(tlen, text_w_px - 24, 12) * 18 + 20 }
+    Image => {
+      if doc.img_path_off[idx] >= 0 {
+        packed := img_disp_size(node, doc.img_disp_w[idx], doc.img_disp_h[idx], text_w_px)
+        h := packed - (packed / 10000) * 10000
+        cap := 0
+        if tlen > 0 { cap = text_lines(tlen, text_w_px, 12) * 18 + 6 }
+        ret h + cap + 14
+      }
+      ret 64
     }
-    Paragraph => {
-      cpl := text_w_px / 12
-      if cpl < 8 { cpl = 8 }
-      lines := (text_len + cpl - 1) / cpl
-      if lines < 1 { lines = 1 }
-      ret lines * 18 + 8
-    }
-    Link => {
-      cpl := text_w_px / 12
-      if cpl < 8 { cpl = 8 }
-      lines := (text_len + cpl - 1) / cpl
-      if lines < 1 { lines = 1 }
-      ret lines * 18 + 8
+    Media => {
+      if doc.img_path_off[idx] >= 0 {
+        packed := img_disp_size(node, doc.img_disp_w[idx], doc.img_disp_h[idx], text_w_px)
+        h := packed - (packed / 10000) * 10000
+        ret h + 72
+      }
+      ret 84
     }
   }
   ret 26
@@ -142,10 +176,9 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
   scroll_idx := view.scroll_idx
   win_w := view.win_w
   win_h := view.win_h
-  out := alloc(u8, 262144) // 256 KiB cap
+  out := alloc(u8, 262144)
   p := 0
 
-  // Top browser chrome: fixed 36px row so the URL bar never squishes.
   p = emit_str(out, p, "window \"Tok Gist Browser\" {\n")
   p = emit_str(out, p, "  col gap=2 pad=3 {\n")
   p = emit_str(out, p, "    row gap=2 h=36 {\n")
@@ -157,40 +190,49 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
   p = emit_str(out, p, "      button \"Go\" id=nav_go primary shrink=0 h=36\n")
   p = emit_str(out, p, "    }\n")
 
-  // Main readable document panel: fills the rest of the window,
-  // blocks left-aligned at full text width.
+  // Readable measure: content column capped at 760px, centred.
+  content_w := win_w - 80
+  if content_w > 760 { content_w = 760 }
+  if content_w < 200 { content_w = 200 }
   p = emit_str(out, p, "    panel pad=4 grow=1 {\n")
-  p = emit_str(out, p, "      col gap=1 align=stretch {\n")
+  p = emit_str(out, p, "      row justify=center {\n")
+  p = emit_str(out, p, "        col gap=2 align=stretch w=")
+  p = emit_int(out, p, content_w)
+  p = emit_str(out, p, " {\n")
 
   start := scroll_idx
-  if start < 0 {
-    start = 0
-  }
+  if start < 0 { start = 0 }
   if doc.node_count > 0 && start >= doc.node_count {
     start = doc.node_count - 1
   }
 
-  // Height budget: window minus titlebar (40), chrome row (36),
-  // pads/gaps and the footer line. Emit only blocks that fit;
-  // scrolling moves the window. This is what stops row overlap:
-  // tokui shrinks an over-full column until text paints over
-  // neighbouring rows.
   budget := win_h - 170
   if budget < 80 { budget = 80 }
-  text_w_px := win_w - 80
-  if text_w_px < 160 { text_w_px = 160 }
   used := 0
   emitted := 0
   for idx in start..doc.node_count {
-    if p > 245000 {
-      break
-    }
+    if p > 245000 { break }
     node := doc.nodes[idx]
     tlen := trimmed_len(doc.text_pool, node.text_off, node.text_len)
     if tlen == 0 {
-      continue
+      keep := false
+      match node.kind {
+        Rule => { keep = true }
+        Image => { keep = true }
+        Media => { keep = true }
+        Heading => {}
+        Paragraph => {}
+        Code => {}
+        Link => {}
+        Input => {}
+        Button => {}
+        ListItem => {}
+        Quote => {}
+        TableRow => {}
+      }
+      if !keep { continue }
     }
-    est := block_est_h(node.kind, tlen, text_w_px)
+    est := block_est_h(doc, idx, content_w)
     if emitted > 0 && used + est > budget {
       break
     }
@@ -198,39 +240,154 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
     emitted += 1
     match node.kind {
       Heading => {
-        p = emit_str(out, p, "        heading \"")
-        p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
-        p = emit_str(out, p, "\" align=start\n")
+        if node.level <= 1 {
+          p = emit_str(out, p, "          heading \"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          p = emit_str(out, p, "\" align=start\n")
+          if node.level == 0 {
+            p = emit_str(out, p, "          divider h=2\n")
+          }
+        } else if node.level == 2 {
+          p = emit_str(out, p, "          heading \"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          p = emit_str(out, p, "\" dim align=start\n")
+        } else {
+          p = emit_str(out, p, "          label \"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          p = emit_str(out, p, "\" bold align=start\n")
+        }
       }
       Paragraph => {
-        p = emit_str(out, p, "        label \"")
-        p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
-        p = emit_str(out, p, "\" align=start\n")
+        if node.level - (node.level / 2) * 2 == 1 {
+          p = emit_str(out, p, "          label \"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          p = emit_str(out, p, "\" bold align=start\n")
+        } else if node.level >= 2 {
+          p = emit_str(out, p, "          label \"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          p = emit_str(out, p, "\" dim align=start\n")
+        } else {
+          p = emit_str(out, p, "          label \"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          p = emit_str(out, p, "\" align=start\n")
+        }
       }
       Code => {
-        p = emit_str(out, p, "        card pad=2 {\n          label \"")
+        p = emit_str(out, p, "          card pad=2 {\n            label \"")
         p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:true})
-        p = emit_str(out, p, "\" dim align=start\n        }\n")
+        p = emit_str(out, p, "\" dim align=start\n          }\n")
       }
       Link => {
-        // Label, not button: buttons centre their text and do not
-        // wrap, which centre-stacked HN story titles. A label is
-        // left-aligned, wraps, and still hit-tests by id.
-        p = emit_str(out, p, "        label \"> ")
+        p = emit_str(out, p, "          label \"> ")
         p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
         p = emit_str(out, p, "\" id=link_")
         p = emit_int(out, p, idx)
-        p = emit_str(out, p, " align=start\n")
+        p = emit_str(out, p, " primary align=start\n")
+      }
+      ListItem => {
+        depth := node.level / 1000
+        num := node.level - depth * 1000
+        p = emit_str(out, p, "          row gap=1 {\n")
+        if depth > 0 {
+          p = emit_str(out, p, "            spacer w=")
+          p = emit_int(out, p, depth * 18)
+          p = emit_str(out, p, "\n")
+        }
+        if num > 0 {
+          p = emit_str(out, p, "            label \"")
+          p = emit_int(out, p, num)
+          p = emit_str(out, p, ".\" dim w=30 align=start\n")
+        } else {
+          p = emit_str(out, p, "            label \"-\" primary w=30 align=start\n")
+        }
+        p = emit_str(out, p, "            label \"")
+        p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+        p = emit_str(out, p, "\" grow=1 align=start\n          }\n")
+      }
+      Quote => {
+        p = emit_str(out, p, "          row gap=2 {\n")
+        p = emit_str(out, p, "            divider w=3\n")
+        p = emit_str(out, p, "            label \"")
+        p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+        p = emit_str(out, p, "\" dim grow=1 align=start\n          }\n")
+      }
+      Rule => {
+        p = emit_str(out, p, "          divider h=1\n")
+      }
+      TableRow => {
+        p = emit_str(out, p, "          card pad=2 {\n            label \"")
+        p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+        if node.level == 1 {
+          p = emit_str(out, p, "\" bold align=start\n          }\n")
+        } else {
+          p = emit_str(out, p, "\" align=start\n          }\n")
+        }
+      }
+      Image => {
+        if doc.img_path_off[idx] >= 0 {
+          packed := img_disp_size(node, doc.img_disp_w[idx], doc.img_disp_h[idx], content_w)
+          dw := packed / 10000
+          dh := packed - dw * 10000
+          p = emit_str(out, p, "          image \"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          p = emit_str(out, p, "\" src=\"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.img_path_pool, off:doc.img_path_off[idx], count:doc.img_path_len[idx], preserve_nl:false})
+          p = emit_str(out, p, "\" w=")
+          p = emit_int(out, p, dw)
+          p = emit_str(out, p, " h=")
+          p = emit_int(out, p, dh)
+          p = emit_str(out, p, " fit=contain align=start\n")
+          if tlen > 0 {
+            p = emit_str(out, p, "          label \"")
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+            p = emit_str(out, p, "\" dim align=start\n")
+          }
+        } else {
+          p = emit_str(out, p, "          card pad=2 {\n            label \"[image")
+          if tlen > 0 {
+            p = emit_str(out, p, ": ")
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          }
+          p = emit_str(out, p, "]\" dim align=start\n          }\n")
+        }
+      }
+      Media => {
+        if doc.img_path_off[idx] >= 0 {
+          packed := img_disp_size(node, doc.img_disp_w[idx], doc.img_disp_h[idx], content_w)
+          dw := packed / 10000
+          dh := packed - dw * 10000
+          p = emit_str(out, p, "          image \"poster\" src=\"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.img_path_pool, off:doc.img_path_off[idx], count:doc.img_path_len[idx], preserve_nl:false})
+          p = emit_str(out, p, "\" w=")
+          p = emit_int(out, p, dw)
+          p = emit_str(out, p, " h=")
+          p = emit_int(out, p, dh)
+          p = emit_str(out, p, " fit=contain align=start\n")
+        }
+        p = emit_str(out, p, "          card pad=2 {\n            label \"")
+        if node.level == 1 {
+          p = emit_str(out, p, "[video] ")
+        } else {
+          p = emit_str(out, p, "[audio] ")
+        }
+        if tlen > 0 {
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          p = emit_str(out, p, " - ")
+        }
+        p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+        p = emit_str(out, p, "\" id=link_")
+        p = emit_int(out, p, idx)
+        p = emit_str(out, p, " primary align=start\n          }\n")
       }
       Input => {
-        p = emit_str(out, p, "        input \"")
+        p = emit_str(out, p, "          input \"")
         p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
         p = emit_str(out, p, "\" id=in_")
         p = emit_int(out, p, idx)
         p = emit_str(out, p, " h=36\n")
       }
       Button => {
-        p = emit_str(out, p, "        button \"")
+        p = emit_str(out, p, "          button \"")
         p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
         p = emit_str(out, p, "\" id=btn_")
         p = emit_int(out, p, idx)
@@ -239,13 +396,13 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
     }
   }
 
-  // Footer status indicator
-  p = emit_str(out, p, "        label \"Block ")
+  p = emit_str(out, p, "          label \"Block ")
   p = emit_int(out, p, start + 1)
   p = emit_str(out, p, " / ")
   p = emit_int(out, p, doc.node_count)
   p = emit_str(out, p, "\" dim align=start\n")
 
+  p = emit_str(out, p, "        }\n")
   p = emit_str(out, p, "      }\n")
   p = emit_str(out, p, "    }\n")
   p = emit_str(out, p, "  }\n")
