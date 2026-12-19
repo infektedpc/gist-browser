@@ -109,9 +109,18 @@ and zero leaf overlaps.
   `third_party/stb_image.h` (public domain / MIT, license in file)
 - `tokui.tok`, `font.tok` — vendored tok-ui + Tok Mono (local
   tweaks: blue link / soft-violet strong labels, near-black
-  dark-reader palette, close control as a hollow red ring)
+  dark-reader palette, close control as a hollow red ring,
+  `translucent` card flag painting fill+border at ~70% alpha)
 
 Window controls (minimize / maximize / close, top-right; close
 is just a red O — ring outline, no X, no fill), titlebar
 drag, and edge resize are handled in the Wayland shim, hit-tested
 against the geometry tokui paints.
+
+Loading/status is a Firefox-style overlay (Erin, 2026-12-19):
+semi-translucent panel floating bottom-left over the page,
+width fits its text, pointer-transparent, and gone entirely
+when loading finishes — no pinned status bar stealing page
+height. Errors/notices use the same panel until the next
+action. Pluto should get the equivalent overlay later (its
+red-O shell work is held separately; not done here).

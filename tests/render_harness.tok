@@ -81,12 +81,12 @@ fn main() !io {
   doc.img_disp_h[img_idx] = 380
 
   url := "https://example.com/news/story.html"
-  src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200, status:"Loaded", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
+  src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200, status:"", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
   fails += check("tui has image src", contains(src, "src=\"/tmp/gist-test-img.pam\""))
   fails += check("tui image scaled w", contains(src, "w=760"))
   fails += check("tui alt caption", contains(src, "A red picture"))
   fails += check("tui alt fallback", contains(src, "[image: Gone picture]"))
-  src2 := emit_tui(doc, url, len(url), EmitView{scroll_idx:12, win_w:960, win_h:1200, status:"Loaded", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
+  src2 := emit_tui(doc, url, len(url), EmitView{scroll_idx:12, win_w:960, win_h:1200, status:"", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
   fails += check("tui video placeholder", contains(src2, "[video] Demo clip"))
   fails += check("tui audio placeholder", contains(src2, "[audio] Theme song"))
   fails += check("tui divider", contains(src, "divider"))
@@ -165,12 +165,12 @@ fn main() !io {
       ListItem => {} Quote => {} Rule => {} TableRow => {} Image => {} Media => {}
     }
   }
-  hov_src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200, status:"Loaded", hover_idx:3, visited:sub(vis, 0, 1)})
+  hov_src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200, status:"", hover_idx:3, visited:sub(vis, 0, 1)})
   fails += check("visited link dim", contains(hov_src, "dim align=start h=28"))
   fails += check("kicker host", contains(src, "EXAMPLE.COM - GIST ESSENCE"))
 
   // Article screenshot proof at window size.
-  art_src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640, status:"Loaded", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
+  art_src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640, status:"", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
   if tu_compile(art_src, "", 960, 640) == 0 {
     tu_paint()
     // Close control is just a red O: one full danger ring,
@@ -212,7 +212,7 @@ fn main() !io {
   // HN-like table: story links inside td cells, small window.
   hn := "<table><tr><td>1.</td><td><a href=\"https://example.com/a\">First story title</a> (example.com)</td></tr><tr><td></td><td>123 points by user | 45 comments</td></tr><tr><td>2.</td><td><a href=\"item?id=2\">Second story</a></td></tr><tr><td>3.</td><td><a href=\"https://example.com/c\">Third story</a></td></tr></table>"
   hn_doc := parse_gist(hn)
-  hn_src := emit_tui(hn_doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640, status:"Loaded", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
+  hn_src := emit_tui(hn_doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640, status:"", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
   fails += check("hn tu_compile", tu_compile(hn_src, "", 960, 640) == 0)
   tu_paint()
   hn_links := 0
@@ -259,6 +259,48 @@ fn main() !io {
   }
   fails += check("nav+footer links kept", many_links == 3)
   fails += check("25 images kept", many_imgs == 25)
+  // Firefox-style status overlay: absent when done loading,
+  // bottom-left + text-width + semi-translucent while loading.
+  fails += check("no overlay when loaded", !contains(hn_src, "status_overlay"))
+  load_src := emit_tui(hn_doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640, status:"Loading link...", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
+  fails += check("overlay emitted loading", contains(load_src, "card translucent"))
+  fails += check("overlay width fits text", contains(load_src, "id=status_overlay w=196 h=34"))
+  fails += check("overlay compile", tu_compile(load_src, "", 960, 640) == 0)
+  tu_paint()
+  ov_found := 0
+  ov_alpha := 0
+  for a2 in 0..g_nnodes {
+    if n_dlen[a2] == 14 && g_pool[n_doff[a2]] == 115 {
+      print("overlay x/y/w/h ")
+      print(n_x[a2]); print(" "); print(n_y[a2]); print(" ")
+      print(n_rw[a2]); print(" "); print(n_rh[a2]); print("\n")
+      if n_x[a2] <= 24 && n_y[a2] + n_rh[a2] >= 616 && n_rw[a2] == 196 && n_rh[a2] == 34 { ov_found += 1 }
+      fails += check("overlay click-through", !contains(tu_hit_test(n_x[a2] + 20, n_y[a2] + 13), "status_overlay"))
+    }
+  }
+  for i2 in 0..g_nops {
+    if o_kind[i2] == 6 && o_alpha[i2] == 178 { ov_alpha += 1 }
+  }
+  fails += check("overlay bottom-left geometry", ov_found == 1)
+  fails += check("overlay semi-translucent alpha", ov_alpha >= 1)
+  // Loading screenshot proof.
+  lp := alloc(u8, 960 * 640 * 3 + 64)
+  lhdr := "P6\n960 640\n255\n"
+  for i3 in 0..len(lhdr) { lp[i3] = lhdr[i3] }
+  lpp := len(lhdr)
+  ly := 0
+  for ly < 640 {
+    rows2 := tu_rgba_rows(ly, 640 - ly)
+    nr2 := len(rows2) / (960 * 4)
+    for i4 in 0..960 * nr2 {
+      lp[lpp] = rows2[i4 * 4]
+      lp[lpp + 1] = rows2[i4 * 4 + 1]
+      lp[lpp + 2] = rows2[i4 * 4 + 2]
+      lpp += 3
+    }
+    ly += nr2
+  }
+  writefile("/tmp/gist_loading.ppm", sub(lp, 0, lpp))
   print("fails ")
   print(fails)
   print("\n")

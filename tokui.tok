@@ -54,6 +54,7 @@ F_DIM := 32
 F_BOLD := 64
 F_WRAP := 128
 F_NOWRAP := 256
+F_TRANSLUCENT := 512
 
 // Identity colours: Erin's vibrant set (Bright & Cool,
 // tok-ui-identity Space, adopted 2026-12-18). Three layers:
@@ -183,6 +184,7 @@ o_ilen := alloc(i64, 32768)
 o_doff := alloc(i64, 32768)
 o_dlen := alloc(i64, 32768)
 o_aux := alloc(i64, 32768)
+o_alpha := alloc(i64, 32768)
 o_cx := alloc(i64, 32768)
 o_cy := alloc(i64, 32768)
 o_cw := alloc(i64, 32768)
@@ -384,6 +386,7 @@ fn flag_of(name:[]u8) -> i64 {
   if eq(name, "bold") { ret F_BOLD }
   if eq(name, "wrap") { ret F_WRAP }
   if eq(name, "nowrap") { ret F_NOWRAP }
+  if eq(name, "translucent") { ret F_TRANSLUCENT }
   ret 0
 }
 fn icon_ok(name:[]u8) -> bool {
@@ -1848,7 +1851,9 @@ grid_rh := alloc(i64, 8192)
 // ---- display list (native scene) ----
 // op kinds: 0 rect, 1 text, 2 icon, 3 line, 4 circle, 5 ring,
 // 6 border (o_col = border colour, o_aux = fill, o_scale = width)
+// o_alpha: per-op alpha (255 opaque; translucent card ~178)
 g_op_r := 0
+g_op_alpha := 255
 fn add_op(kind:i64, x:i64, y:i64, w:i64, h:i64, col:i64) -> i64 {
   if g_nops >= OCAP { ret -1 }
   i := g_nops
@@ -1861,6 +1866,8 @@ fn add_op(kind:i64, x:i64, y:i64, w:i64, h:i64, col:i64) -> i64 {
   o_col[i] = col
   o_r[i] = g_op_r
   g_op_r = 0
+  o_alpha[i] = g_op_alpha
+  g_op_alpha = 255
   o_toff[i] = 0
   o_tlen[i] = 0
   o_scale[i] = 2
@@ -2032,6 +2039,9 @@ fn emit_node(node:i64) {
   if k == K_PANEL || k == K_CARD || k == K_MENU || k == K_TOAST {
     r := 10
     if k == K_TOAST { r = 12 }
+    // translucent: semi-transparent fill+border, children
+    // (text) stay opaque -- Firefox status-panel style
+    if has_flag(node, F_TRANSLUCENT) { g_op_alpha = 178 }
     op_border(x, y, w, h, C_SURFACE, r)
     if k == K_TOAST { op_rect(x, y + 8, 4, h - 16, C_HIGHLIGHT, 2) }
   } else if k == K_DOCK {
@@ -2701,6 +2711,7 @@ fn lower_scene() {
     }
     k := o_kind[i]
     if k == 0 {
+      g_d_alpha = o_alpha[i]
       d_fill(o_x[i], o_y[i], o_w[i], o_h[i], o_col[i], o_r[i])
     } else if k == 6 {
       // border: o_col = border colour, o_aux = fill (-1 =
@@ -2708,6 +2719,8 @@ fn lower_scene() {
       g_d_r = o_r[i]
       g_d_aux = o_scale[i]
       g_d_auxcol = o_col[i]
+      g_d_alpha = o_alpha[i]
+      g_d_auxalpha = o_alpha[i]
       if o_aux[i] < 0 {
         g_d_alpha = 0
         add_draw(3, o_x[i], o_y[i], o_w[i], o_h[i], 0)
@@ -3221,6 +3234,7 @@ fn html_attrs(node:i64, is_root:bool) {
   if has_flag(node, F_ON) { out_s(" on") }
   if has_flag(node, F_DIM) { out_s(" dim") }
   if has_flag(node, F_BOLD) { out_s(" bold") }
+  if has_flag(node, F_TRANSLUCENT) { out_s(" translucent") }
   if n_kind[node] == K_LABEL || n_kind[node] == K_HEADING ||
      n_kind[node] == K_BUTTON || n_kind[node] == K_TAB ||
      n_kind[node] == K_ITEM || n_kind[node] == K_BADGE ||
@@ -3466,6 +3480,7 @@ fn html_page() {
   out_s(".t-row,.t-dock,.t-tabs{display:flex;flex-direction:row}.t-col,.t-panel,.t-card,.t-menu,.t-list,.t-scroll,.t-toast,.t-winbody{display:flex;flex-direction:column}\n")
   out_s(".t-grid{display:grid}.t-stack{position:relative}.t-stack>*{position:absolute;inset:0}.t-scroll{overflow:auto}\n")
   out_s(".t-panel,.t-card{background:var(--surface);border:1px solid var(--border);border-radius:10px}\n")
+  out_s(".t-card.translucent,.t-panel.translucent{background:color-mix(in srgb,var(--surface) 70%,transparent);border-color:color-mix(in srgb,var(--border) 70%,transparent)}\n")
   out_s(".t-dock{background:var(--surface);border:1px solid var(--border);border-radius:14px;min-height:56px}\n")
   out_s(".t-menu,.t-list{list-style:none;margin:0}.t-menu{background:var(--surface);border:1px solid var(--border);border-radius:10px;min-width:180px}\n")
   out_s(".t-window,.t-dialog{background:var(--bg);border:1px solid var(--border);border-radius:14px;display:flex;flex-direction:column;overflow:hidden}\n")

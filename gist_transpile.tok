@@ -210,7 +210,12 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
   content_w := win_w - 80
   if content_w > 760 { content_w = 760 }
   if content_w < 200 { content_w = 200 }
-  p = emit_str(out, p, "    col pad=3 grow=1 {\n")
+  // Page + Firefox-style status overlay share a stack: the
+  // overlay floats bottom-left over the page, width fits its
+  // text, and is absent entirely when status is empty (done
+  // loading), so no pinned bar steals page height.
+  p = emit_str(out, p, "    stack grow=1 {\n")
+  p = emit_str(out, p, "      col pad=3 grow=1 {\n")
   p = emit_str(out, p, "      row justify=center {\n")
   p = emit_str(out, p, "        col gap=1 align=stretch w=")
   p = emit_int(out, p, content_w)
@@ -243,7 +248,7 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
     start = doc.node_count - 1
   }
 
-  budget := win_h - 150
+  budget := win_h - 118
   if budget < 80 { budget = 80 }
   used := 0
   emitted := 0
@@ -441,17 +446,23 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
 
   p = emit_str(out, p, "        }\n")
   p = emit_str(out, p, "      }\n")
-  p = emit_str(out, p, "    }\n")
-  p = emit_str(out, p, "    spacer grow=1\n")
-  p = emit_str(out, p, "    row gap=2 h=24 {\n")
-  p = emit_str(out, p, "      label \"")
-  p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:view.status, off:0, count:len(view.status), preserve_nl:false})
-  p = emit_str(out, p, "\" dim grow=1 align=start\n")
-  p = emit_str(out, p, "      label \"Block ")
-  p = emit_int(out, p, start + 1)
-  p = emit_str(out, p, " / ")
-  p = emit_int(out, p, doc.node_count)
-  p = emit_str(out, p, " - scroll to read\" dim align=end\n")
+  p = emit_str(out, p, "      }\n")
+  if len(view.status) > 0 {
+    // Width fits the text: 12px/char (Tok Mono scale 2) +
+    // padding, capped to the window (nowrap ellipsizes).
+    ow := len(view.status) * 12 + 16
+    if ow > win_w - 24 { ow = win_w - 24 }
+    if ow < 48 { ow = 48 }
+    p = emit_str(out, p, "      col justify=end align=start {\n")
+    p = emit_str(out, p, "        card translucent pad=2 id=status_overlay w=")
+    p = emit_int(out, p, ow)
+    p = emit_str(out, p, " h=34 {\n")
+    p = emit_str(out, p, "          label \"")
+    p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:view.status, off:0, count:len(view.status), preserve_nl:false})
+    p = emit_str(out, p, "\" dim nowrap align=start\n")
+    p = emit_str(out, p, "        }\n")
+    p = emit_str(out, p, "      }\n")
+  }
   p = emit_str(out, p, "    }\n")
   p = emit_str(out, p, "  }\n")
   p = emit_str(out, p, "}\n")
@@ -466,7 +477,8 @@ fn tu_hit_test(x:i64, y:i64) -> []u8 {
   best := -1
   best_area := 0
   for i in 0..g_nnodes {
-    if n_dlen[i] > 0 && x >= n_x[i] && x < n_x[i] + n_rw[i] && y >= n_y[i] && y < n_y[i] + n_rh[i] {
+    // status overlay is pointer-transparent (Firefox panel)
+    if n_dlen[i] > 0 && !eq(sub(g_pool, n_doff[i], n_doff[i] + n_dlen[i]), "status_overlay") && x >= n_x[i] && x < n_x[i] + n_rw[i] && y >= n_y[i] && y < n_y[i] + n_rh[i] {
       area := n_rw[i] * n_rh[i]
       if best < 0 || area <= best_area { best = i; best_area = area }
     }

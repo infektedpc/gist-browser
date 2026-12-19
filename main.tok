@@ -420,7 +420,9 @@ fn main() !io {
         Ok(html) => {
           active_doc = parse_gist(html)
           fetch_images(active_doc, st.url_buf, st.url_len, 0)
-          st = set_status(st, "Loaded - click a turquoise link to follow it")
+          // Done loading: clear status so the Firefox-style
+          // overlay disappears and the page gets the room.
+          st = set_status(st, "")
         }
         Err(msg) => {
           active_doc = parse_gist("<h1>Fetch Error</h1><p>Unable to load page. Check the address and try Go again.</p>")
