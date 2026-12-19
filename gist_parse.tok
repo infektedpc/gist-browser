@@ -229,9 +229,18 @@ fn pool_int(pool: []u8, off: i64, count: i64) -> i64 {
   ret v
 }
 
+fn is_link_kind(k: NodeKind) -> bool {
+  match k {
+    Link => { ret true }
+    Heading => {} Paragraph => {} Code => {} Input => {} Button => {}
+    ListItem => {} Quote => {} Rule => {} TableRow => {} Image => {} Media => {}
+  }
+  ret false
+}
+
 fn parse_gist(html: []u8) -> GistDoc {
   hlen := len(html)
-  max_nodes := 2048
+  max_nodes := 4096
   pool := alloc(u8, hlen + hlen / 4 + 8192)
   nodes := alloc(GistNode, max_nodes)
   attr_len_slot := alloc(i64, 1)
@@ -241,6 +250,7 @@ fn parse_gist(html: []u8) -> GistDoc {
   i := 0
 
   skip_depth := 0
+  chrome_depth := 0
   in_code := false
   in_block := false
   cur_kind := NodeKind.Paragraph
@@ -290,8 +300,6 @@ fn parse_gist(html: []u8) -> GistDoc {
       if match_tag_name(html, tag_pos, "script")
         || match_tag_name(html, tag_pos, "style")
         || match_tag_name(html, tag_pos, "svg")
-        || match_tag_name(html, tag_pos, "nav")
-        || match_tag_name(html, tag_pos, "footer")
         || match_tag_name(html, tag_pos, "noscript")
         || match_tag_name(html, tag_pos, "iframe")
         || match_tag_name(html, tag_pos, "select")
@@ -306,6 +314,17 @@ fn parse_gist(html: []u8) -> GistDoc {
       }
 
       if skip_depth > 0 {
+        i = tag_end + 1
+        continue
+      }
+
+      // Nav/footer: keep every link, drop the surrounding text.
+      if match_tag_name(html, tag_pos, "nav") || match_tag_name(html, tag_pos, "footer") {
+        if is_closing {
+          if chrome_depth > 0 { chrome_depth -= 1 }
+        } else {
+          chrome_depth += 1
+        }
         i = tag_end + 1
         continue
       }
@@ -354,7 +373,7 @@ fn parse_gist(html: []u8) -> GistDoc {
       // Flush pending text run before switching element state.
       // Table cells are the exception: they accumulate into the row.
       is_cell := match_tag_name(html, tag_pos, "td") || match_tag_name(html, tag_pos, "th")
-      if in_block && p_off > block_start && n_cnt < max_nodes && !is_cell {
+      if in_block && p_off > block_start && n_cnt < max_nodes && !is_cell && (chrome_depth == 0 || is_link_kind(cur_kind)) {
         nodes[n_cnt] = GistNode {
           kind: cur_kind,
           text_off: block_start,

@@ -118,7 +118,11 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surfa
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) {}
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
-    ptr_x = wl_fixed_to_int(x); ptr_y = wl_fixed_to_int(y);
+    int nx = wl_fixed_to_int(x), ny = wl_fixed_to_int(y);
+    // Hover events for link highlight, throttled to 12px cells
+    // so the queue never floods with motion.
+    if (abs(nx - ptr_x) + abs(ny - ptr_y) >= 12) push_ev(8, nx, ny);
+    ptr_x = nx; ptr_y = ny;
 }
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t btn, uint32_t state) {
     if (state != WL_POINTER_BUTTON_STATE_PRESSED || btn != 0x110 /* BTN_LEFT */) return;
@@ -261,8 +265,11 @@ int64_t wl_host_poll_event_raw(int64_t *out_type, int64_t *out_a, int64_t *out_b
     wl_display_dispatch_pending(display);
     wl_display_flush(display);
     if (ev_head == ev_tail) {
-        // Block briefly if queue is empty
-        if (wl_display_dispatch(display) < 0) return -1;
+        // Non-blocking: main loop must paint its Loading frame
+        // before a fetch blocks it, so never park in dispatch.
+        usleep(16000);
+        wl_display_dispatch_pending(display);
+        wl_display_flush(display);
     }
     if (ev_head == ev_tail) {
         *out_type = EV_NONE;

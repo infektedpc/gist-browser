@@ -136,19 +136,19 @@ fn block_est_h(doc: GistDoc, idx: i64, text_w_px: i64) -> i64 {
   match node.kind {
     Heading => {
       if node.level <= 2 {
-        ret text_lines(tlen, text_w_px, 18) * 26 + 18
+        ret text_lines(tlen, text_w_px, 18) * 30 + 22
       }
-      ret text_lines(tlen, text_w_px, 12) * 18 + 14
+      ret text_lines(tlen, text_w_px, 12) * 20 + 16
     }
     Input => { ret 52 }
     Button => { ret 52 }
-    Code => { ret text_lines(tlen, text_w_px - 24, 12) * 18 + 32 }
-    Paragraph => { ret text_lines(tlen, text_w_px, 12) * 18 + 12 }
-    Link => { ret text_lines(tlen + 2, text_w_px, 12) * 18 + 10 }
-    ListItem => { ret text_lines(tlen, text_w_px - 40, 12) * 18 + 8 }
-    Quote => { ret text_lines(tlen, text_w_px - 36, 12) * 18 + 20 }
+    Code => { ret text_lines(tlen, text_w_px - 24, 12) * 20 + 36 }
+    Paragraph => { ret text_lines(tlen, text_w_px, 12) * 20 + 12 }
+    Link => { ret text_lines(tlen + 2, text_w_px, 12) * 20 + 14 }
+    ListItem => { ret text_lines(tlen, text_w_px - 40, 12) * 20 + 10 }
+    Quote => { ret text_lines(tlen, text_w_px - 36, 12) * 20 + 20 }
     Rule => { ret 25 }
-    TableRow => { ret text_lines(tlen, text_w_px - 24, 12) * 18 + 20 }
+    TableRow => { ret text_lines(tlen, text_w_px, 12) * 20 + 8 }
     Image => {
       if doc.img_path_off[idx] >= 0 {
         packed := img_disp_size(node, doc.img_disp_w[idx], doc.img_disp_h[idx], text_w_px)
@@ -171,47 +171,84 @@ fn block_est_h(doc: GistDoc, idx: i64, text_w_px: i64) -> i64 {
   ret 26
 }
 
-struct EmitView { scroll_idx: i64, win_w: i64, win_h: i64 }
+fn link_hash(pool: []u8, off: i64, count: i64) -> i64 {
+  h := 1469598103934665603
+  for i in 0..count {
+    h = (h ^ i64(pool[off + i])) * 1099511628211
+  }
+  ret h
+}
+
+fn is_visited(visited: []i64, h: i64) -> bool {
+  for i in 0..len(visited) {
+    if visited[i] == h { ret true }
+  }
+  ret false
+}
+
+struct EmitView { scroll_idx: i64, win_w: i64, win_h: i64, status: []u8, hover_idx: i64, visited: []i64 }
 fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
   scroll_idx := view.scroll_idx
   win_w := view.win_w
   win_h := view.win_h
-  out := alloc(u8, 262144)
+  out := alloc(u8, 1048576)
   p := 0
 
-  p = emit_str(out, p, "window \"Tok Gist Browser\" {\n")
-  p = emit_str(out, p, "  col gap=2 pad=3 {\n")
-  p = emit_str(out, p, "    row gap=2 h=36 {\n")
-  p = emit_str(out, p, "      button \"<\" id=nav_back ghost shrink=0 h=36\n")
-  p = emit_str(out, p, "      button \">\" id=nav_fwd ghost shrink=0 h=36\n")
+  p = emit_str(out, p, "window \"● gist\" {\n")
+  p = emit_str(out, p, "  col gap=2 pad=2 grow=1 {\n")
+  p = emit_str(out, p, "    row gap=2 h=40 {\n")
+  p = emit_str(out, p, "      button \"<\" id=nav_back shrink=0 w=40 h=40\n")
+  p = emit_str(out, p, "      button \">\" id=nav_fwd shrink=0 w=40 h=40\n")
+  p = emit_str(out, p, "      button \"R\" id=nav_reload ghost shrink=0 w=40 h=40\n")
   p = emit_str(out, p, "      input \"")
   p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:url_buf, off:0, count:url_len, preserve_nl:false})
-  p = emit_str(out, p, "\" id=url_bar grow=1 h=36\n")
-  p = emit_str(out, p, "      button \"Go\" id=nav_go primary shrink=0 h=36\n")
+  p = emit_str(out, p, "\" id=url_bar grow=1 h=40\n")
+  p = emit_str(out, p, "      button \"Go\" id=nav_go primary shrink=0 w=64 h=40\n")
   p = emit_str(out, p, "    }\n")
 
   // Readable measure: content column capped at 760px, centred.
   content_w := win_w - 80
   if content_w > 760 { content_w = 760 }
   if content_w < 200 { content_w = 200 }
-  p = emit_str(out, p, "    panel pad=4 grow=1 {\n")
+  p = emit_str(out, p, "    col pad=3 grow=1 {\n")
   p = emit_str(out, p, "      row justify=center {\n")
-  p = emit_str(out, p, "        col gap=2 align=stretch w=")
+  p = emit_str(out, p, "        col gap=1 align=stretch w=")
   p = emit_int(out, p, content_w)
   p = emit_str(out, p, " {\n")
 
+  // Section kicker: host in blue caps, dark-reader style.
+  if scroll_idx == 0 {
+    p = emit_str(out, p, "          label \"")
+    host_start := 0
+    slashes := 0
+    for i in 0..url_len {
+      if url_buf[i] == 47 {
+        slashes += 1
+        if slashes == 2 { host_start = i + 1 }
+        if slashes == 3 { break }
+      }
+      if slashes == 2 && i >= host_start {
+        c := url_buf[i]
+        if c >= 97 && c <= 122 { c = c - 32 }
+        out[p] = c
+        p += 1
+      }
+    }
+    p = emit_str(out, p, " - GIST ESSENCE\" primary align=start\n")
+    p = emit_str(out, p, "          divider h=2\n")
+  }
   start := scroll_idx
   if start < 0 { start = 0 }
   if doc.node_count > 0 && start >= doc.node_count {
     start = doc.node_count - 1
   }
 
-  budget := win_h - 170
+  budget := win_h - 150
   if budget < 80 { budget = 80 }
   used := 0
   emitted := 0
   for idx in start..doc.node_count {
-    if p > 245000 { break }
+    if p > 1000000 { break }
     node := doc.nodes[idx]
     tlen := trimmed_len(doc.text_pool, node.text_off, node.text_len)
     if tlen == 0 {
@@ -278,11 +315,17 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         p = emit_str(out, p, "\" dim align=start\n          }\n")
       }
       Link => {
-        p = emit_str(out, p, "          label \"> ")
+        p = emit_str(out, p, "          label \"")
         p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
         p = emit_str(out, p, "\" id=link_")
         p = emit_int(out, p, idx)
-        p = emit_str(out, p, " primary align=start\n")
+        if idx == view.hover_idx {
+          p = emit_str(out, p, " bold align=start h=28\n")
+        } else if is_visited(view.visited, link_hash(doc.text_pool, node.target_off, node.target_len)) {
+          p = emit_str(out, p, " dim align=start h=28\n")
+        } else {
+          p = emit_str(out, p, " primary align=start h=28\n")
+        }
       }
       ListItem => {
         depth := node.level / 1000
@@ -315,12 +358,12 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         p = emit_str(out, p, "          divider h=1\n")
       }
       TableRow => {
-        p = emit_str(out, p, "          card pad=2 {\n            label \"")
+        p = emit_str(out, p, "          label \"")
         p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
         if node.level == 1 {
-          p = emit_str(out, p, "\" bold align=start\n          }\n")
+          p = emit_str(out, p, "\" bold align=start\n")
         } else {
-          p = emit_str(out, p, "\" align=start\n          }\n")
+          p = emit_str(out, p, "\" dim align=start\n")
         }
       }
       Image => {
@@ -396,17 +439,47 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
     }
   }
 
-  p = emit_str(out, p, "          label \"Block ")
+  p = emit_str(out, p, "        }\n")
+  p = emit_str(out, p, "      }\n")
+  p = emit_str(out, p, "    }\n")
+  p = emit_str(out, p, "    spacer grow=1\n")
+  p = emit_str(out, p, "    row gap=2 h=24 {\n")
+  p = emit_str(out, p, "      label \"")
+  p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:view.status, off:0, count:len(view.status), preserve_nl:false})
+  p = emit_str(out, p, "\" dim grow=1 align=start\n")
+  p = emit_str(out, p, "      label \"Block ")
   p = emit_int(out, p, start + 1)
   p = emit_str(out, p, " / ")
   p = emit_int(out, p, doc.node_count)
-  p = emit_str(out, p, "\" dim align=start\n")
-
-  p = emit_str(out, p, "        }\n")
-  p = emit_str(out, p, "      }\n")
+  p = emit_str(out, p, " - scroll to read\" dim align=end\n")
   p = emit_str(out, p, "    }\n")
   p = emit_str(out, p, "  }\n")
   p = emit_str(out, p, "}\n")
 
   ret sub(out, 0, p)
+}
+
+// Hit test with a forgiving target: exact rect first (smallest
+// wins), then link rows expanded 8px vertically, so a click on
+// the card padding or just under the glyphs still follows.
+fn tu_hit_test(x:i64, y:i64) -> []u8 {
+  best := -1
+  best_area := 0
+  for i in 0..g_nnodes {
+    if n_dlen[i] > 0 && x >= n_x[i] && x < n_x[i] + n_rw[i] && y >= n_y[i] && y < n_y[i] + n_rh[i] {
+      area := n_rw[i] * n_rh[i]
+      if best < 0 || area <= best_area { best = i; best_area = area }
+    }
+  }
+  if best >= 0 {
+    ret sub(g_pool, n_doff[best], n_doff[best] + n_dlen[best])
+  }
+  for i in 0..g_nnodes {
+    if n_dlen[i] > 5 && g_pool[n_doff[i]] == 108 && g_pool[n_doff[i] + 4] == 95 {
+      if x >= n_x[i] - 8 && x < n_x[i] + n_rw[i] + 8 && y >= n_y[i] - 8 && y < n_y[i] + n_rh[i] + 8 {
+        ret sub(g_pool, n_doff[i], n_doff[i] + n_dlen[i])
+      }
+    }
+  }
+  ret ""
 }

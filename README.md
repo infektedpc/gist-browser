@@ -18,7 +18,7 @@ of scripts, trackers, frameworks and layout machinery; what the
 reader actually came for is a title, some headings, paragraphs,
 links, lists, maybe a picture. Gist keeps that essence and
 renders it as a calm, reader-grade document in the house style
-(Pluto palette, Tok Mono feel, 760px measure, left-aligned,
+(near-black dark-reader ground, Tok Mono, 760px measure, left-aligned,
 generous spacing).
 
 ### Budgets (strict, by design)
@@ -28,7 +28,7 @@ generous spacing).
 | Page HTML | 512 KiB fetched, rest truncated |
 | JavaScript | none — never fetched, never run |
 | CSS / fonts / trackers | none — dropped unread |
-| Images | max 10 per page, 2 MiB each, 6 MiB total, downscaled to ≤760px wide |
+| Images | every image, lazy by scroll window, ≤4 MiB fetched each, downscaled to ≤640px wide on decode |
 | Video / audio | poster + labelled placeholder link, no playback |
 | Blocks painted | only what fits the window (scroll moves the window) |
 | Whole browser | one Tok program + two small C shims, ~430 KB binary |
@@ -46,7 +46,10 @@ generous spacing).
   broken-image hole or a hang.
 
 What is kept: title and heading hierarchy, paragraphs with
-strong/em emphasis, links (Pluto blue, clickable), bullet and
+strong/em emphasis, every link (blue, clickable, hover and
+visited states, including nav/footer links), every image
+(lazy-fetched by scroll window, downscaled on decode, alt
+caption fallback only on fetch/decode failure), bullet and
 numbered lists, blockquotes, rules, code blocks, basic tables,
 forms (inputs/buttons), images with captions, media posters.
 Entities are decoded; relative URLs resolve against the page.
@@ -104,8 +107,9 @@ and zero leaf overlaps.
 - `curl_shim.c` — libcurl fetch
 - `image_shim.c` — image decode/scale to PAM via vendored
   `third_party/stb_image.h` (public domain / MIT, license in file)
-- `tokui.tok`, `font.tok` — vendored tok-ui (one local tweak:
-  `primary`/`bold` labels paint Pluto accent / tok-ui purple)
+- `tokui.tok`, `font.tok` — vendored tok-ui + Tok Mono (local
+  tweaks: blue link / soft-violet strong labels, near-black
+  dark-reader palette)
 
 Window controls (minimize / maximize / close, top-right), titlebar
 drag, and edge resize are handled in the Wayland shim, hit-tested

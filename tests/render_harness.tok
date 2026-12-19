@@ -81,12 +81,12 @@ fn main() !io {
   doc.img_disp_h[img_idx] = 380
 
   url := "https://example.com/news/story.html"
-  src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200})
+  src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200, status:"Loaded", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
   fails += check("tui has image src", contains(src, "src=\"/tmp/gist-test-img.pam\""))
   fails += check("tui image scaled w", contains(src, "w=760"))
   fails += check("tui alt caption", contains(src, "A red picture"))
   fails += check("tui alt fallback", contains(src, "[image: Gone picture]"))
-  src2 := emit_tui(doc, url, len(url), EmitView{scroll_idx:12, win_w:960, win_h:1200})
+  src2 := emit_tui(doc, url, len(url), EmitView{scroll_idx:12, win_w:960, win_h:1200, status:"Loaded", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
   fails += check("tui video placeholder", contains(src2, "[video] Demo clip"))
   fails += check("tui audio placeholder", contains(src2, "[audio] Theme song"))
   fails += check("tui divider", contains(src, "divider"))
@@ -134,11 +134,113 @@ fn main() !io {
   fails += check("image node scaled", img_found >= 1)
 
 
-  // HN-like: many links, small window, still 0 overlaps
-  hn := "<h1>Hacker News</h1>"
+  // Click simulation: every emitted link id must hit at its
+  // centre and 6px below its rect (card padding / near miss).
+  link_hits := 0
+  link_total := 0
+  for a in 0..g_nnodes {
+    if n_dlen[a] > 5 && g_pool[n_doff[a]] == 108 {
+      link_total += 1
+      cx := n_x[a] + n_rw[a] / 2
+      cy := n_y[a] + n_rh[a] / 2
+      if contains(tu_hit_test(cx, cy), "link_") { link_hits += 1 }
+      if contains(tu_hit_test(cx, n_y[a] + n_rh[a] + 6), "link_") { link_hits += 1 }
+    }
+  }
+  fails += check("article links clickable", link_total >= 1 && link_hits == link_total * 2)
+  chrome_hits := 0
+  for a in 0..g_nnodes {
+    if n_dlen[a] > 4 && g_pool[n_doff[a]] == 110 {
+      if contains(tu_hit_test(n_x[a] + n_rw[a] / 2, n_y[a] + n_rh[a] / 2), "nav_") { chrome_hits += 1 }
+    }
+  }
+  fails += check("chrome nav clickable", chrome_hits >= 3)
+  // Hover + visited link states in emitted scene
+  vis := alloc(i64, 1)
+  for idx in 0..doc.node_count {
+    node := doc.nodes[idx]
+    match node.kind {
+      Link => { vis[0] = link_hash(doc.text_pool, node.target_off, node.target_len) }
+      Heading => {} Paragraph => {} Code => {} Input => {} Button => {}
+      ListItem => {} Quote => {} Rule => {} TableRow => {} Image => {} Media => {}
+    }
+  }
+  hov_src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200, status:"Loaded", hover_idx:3, visited:sub(vis, 0, 1)})
+  fails += check("visited link dim", contains(hov_src, "dim align=start h=28"))
+  fails += check("kicker host", contains(src, "EXAMPLE.COM - GIST ESSENCE"))
+
+  // Article screenshot proof at window size.
+  art_src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640, status:"Loaded", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
+  if tu_compile(art_src, "", 960, 640) == 0 {
+    tu_paint()
+    ap := alloc(u8, 960 * 640 * 3 + 64)
+    ahdr := "P6\n960 640\n255\n"
+    for i in 0..len(ahdr) { ap[i] = ahdr[i] }
+    app := len(ahdr)
+    ay := 0
+    for ay < 640 {
+      rows := tu_rgba_rows(ay, 640 - ay)
+      nr := len(rows) / (960 * 4)
+      for i in 0..960 * nr {
+        ap[app] = rows[i * 4]
+        ap[app + 1] = rows[i * 4 + 1]
+        ap[app + 2] = rows[i * 4 + 2]
+        app += 3
+      }
+      ay += nr
+    }
+    writefile("/tmp/gist_article.ppm", sub(ap, 0, app))
+  }
+  // HN-like table: story links inside td cells, small window.
+  hn := "<table><tr><td>1.</td><td><a href=\"https://example.com/a\">First story title</a> (example.com)</td></tr><tr><td></td><td>123 points by user | 45 comments</td></tr><tr><td>2.</td><td><a href=\"item?id=2\">Second story</a></td></tr><tr><td>3.</td><td><a href=\"https://example.com/c\">Third story</a></td></tr></table>"
   hn_doc := parse_gist(hn)
-  hn_src := emit_tui(hn_doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640})
+  hn_src := emit_tui(hn_doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640, status:"Loaded", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
   fails += check("hn tu_compile", tu_compile(hn_src, "", 960, 640) == 0)
+  tu_paint()
+  hn_links := 0
+  hn_hits := 0
+  for a in 0..g_nnodes {
+    if n_dlen[a] > 5 && g_pool[n_doff[a]] == 108 {
+      hn_links += 1
+      if contains(tu_hit_test(n_x[a] + 20, n_y[a] + n_rh[a] / 2), "link_") { hn_hits += 1 }
+      if n_rh[a] >= 18 { hn_hits += 1 }
+    }
+  }
+  fails += check("hn table links clickable", hn_links == 3 && hn_hits == 6)
+  // Screenshot proof: painted HN frame to PPM for eyeballing.
+  ppm := alloc(u8, 960 * 640 * 3 + 64)
+  hdr := "P6\n960 640\n255\n"
+  for i in 0..len(hdr) { ppm[i] = hdr[i] }
+  pp := len(hdr)
+  yy := 0
+  for yy < 640 {
+    rows := tu_rgba_rows(yy, 640 - yy)
+    nr := len(rows) / (960 * 4)
+    for i in 0..960 * nr {
+      ppm[pp] = rows[i * 4]
+      ppm[pp + 1] = rows[i * 4 + 1]
+      ppm[pp + 2] = rows[i * 4 + 2]
+      pp += 3
+    }
+    yy += nr
+  }
+  writefile("/tmp/gist_after.ppm", sub(ppm, 0, pp))
+  // Nav/footer links kept, chrome text dropped; many images kept.
+  many := "<nav>Menu text <a href=\"/home\">Home</a> <a href=\"/about\">About</a></nav><p>Body</p><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><img src=\"p.png\" alt=\"pic\"><footer>Copyright <a href=\"/privacy\">Privacy</a></footer>"
+  many_doc := parse_gist(many)
+  many_links := 0
+  many_imgs := 0
+  for idx in 0..many_doc.node_count {
+    node := many_doc.nodes[idx]
+    match node.kind {
+      Link => { many_links += 1 }
+      Image => { many_imgs += 1 }
+      Heading => {} Paragraph => {} Code => {} Input => {} Button => {}
+      ListItem => {} Quote => {} Rule => {} TableRow => {} Media => {}
+    }
+  }
+  fails += check("nav+footer links kept", many_links == 3)
+  fails += check("25 images kept", many_imgs == 25)
   print("fails ")
   print(fails)
   print("\n")

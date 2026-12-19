@@ -56,6 +56,12 @@ struct BrowserState {
   needs_nav: bool,
   needs_redraw: bool,
   running: bool,
+  status_buf: []u8,
+  status_len: i64,
+  loading_shown: bool,
+  hover_idx: i64,
+  visited: []i64,
+  visited_count: i64,
 }
 
 struct CopyArgs { dst: []u8, dst_off: i64, src: []u8, src_off: i64, count: i64 }
@@ -70,6 +76,15 @@ fn copy_bytes(a:CopyArgs) -> i64  {
     dst[dst_off + i] = src[src_off + i]
   }
   ret dst_off + count
+}
+
+fn set_status(st: BrowserState, msg: []u8) -> BrowserState {
+  next := st
+  n := len(msg)
+  if n > 255 { n = 255 }
+  copy_bytes(CopyArgs{dst:next.status_buf, dst_off:0, src:msg, src_off:0, count:n})
+  next.status_len = n
+  ret next
 }
 
 fn push_history(st: BrowserState) -> BrowserState {
@@ -214,15 +229,23 @@ fn resolve_url(base: []u8, base_len: i64, href: []u8) -> []u8 {
 }
 
 // Fetch + decode page images (and media posters) into PAM files
-// tokui can paint. Budgeted so a page never hangs on media:
-// at most 10 images, 2 MiB each, 6 MiB total fetched.
-// Failures leave the alt-text placeholder in place.
-fn fetch_images(doc: GistDoc, base: []u8, base_len: i64) !io {
-  fetched := 0
-  total := 0
+// tokui can paint. Every image appears: no count/total cap.
+// Lazy by scroll window (48 blocks ahead) so a media-heavy page
+// never hangs on first paint; scrolling fetches the next window.
+// Each image is downscaled to <=640px wide on decode, so the
+// painted copy is small whatever the source size. Alt-text
+// placeholder only on fetch/decode failure (marked -2, no retry).
+fn fetch_images(doc: GistDoc, base: []u8, base_len: i64, start: i64) !io {
   path_off := 0
-  for idx in 0..doc.node_count {
-    if fetched >= 10 || total >= 6291456 { break }
+  for k in 0..doc.node_count {
+    if doc.img_path_off[k] >= 0 && doc.img_path_off[k] + doc.img_path_len[k] > path_off {
+      path_off = doc.img_path_off[k] + doc.img_path_len[k]
+    }
+  }
+  end := start + 48
+  if end > doc.node_count { end = doc.node_count }
+  for idx in start..end {
+    if doc.img_path_off[idx] != -1 { continue }
     node := doc.nodes[idx]
     src_off := -1
     src_len := 0
@@ -251,18 +274,18 @@ fn fetch_images(doc: GistDoc, base: []u8, base_len: i64) !io {
     if src_off < 0 || src_len == 0 { continue }
     href := sub(doc.text_pool, src_off, src_off + src_len)
     url := resolve_url(base, base_len, href)
-    if len(url) == 0 { continue }
+    if len(url) == 0 { doc.img_path_off[idx] = -2; continue }
     // Skip SVG: stb_image cannot decode it, placeholder is honest.
     if len(url) >= 4 && url[len(url) - 4] == 46 && url[len(url) - 3] == 115 {
+      doc.img_path_off[idx] = -2
       continue
     }
     empty := alloc(u8, 1)
-    res := fetch_capped(FetchArgs{url_buf:url, url_len:len(url), post_body:sub(empty, 0, 0), cap:2097152})
+    res := fetch_capped(FetchArgs{url_buf:url, url_len:len(url), post_body:sub(empty, 0, 0), cap:4194304})
     match res {
       Ok(bytes) => {
-        total += len(bytes)
-        pam := alloc(u8, 2097152)
-        packed := gist_decode_image(bytes, pam, 760)
+        pam := alloc(u8, 2621440)
+        packed := gist_decode_image(bytes, pam, 640)
         if packed > 0 {
           dw := packed / 4294967296
           dh := packed - dw * 4294967296
@@ -302,12 +325,19 @@ fn fetch_images(doc: GistDoc, base: []u8, base_len: i64) !io {
               path_off += pp
               doc.img_disp_w[idx] = dw
               doc.img_disp_h[idx] = dh
-              fetched += 1
-            }
+              }
+          } else {
+            doc.img_path_off[idx] = -2
           }
+        } else {
+          doc.img_path_off[idx] = -2
+        }
+        if doc.img_path_off[idx] == -1 {
+          doc.img_path_off[idx] = -2
         }
       }
       Err(msg) => {
+        doc.img_path_off[idx] = -2
         // placeholder stays
       }
     }
@@ -335,7 +365,14 @@ fn main() !io {
     needs_nav: true,
     needs_redraw: true,
     running: true,
+    status_buf: alloc(u8, 256),
+    status_len: 0,
+    loading_shown: false,
+    hover_idx: -1,
+    visited: alloc(i64, 128),
+    visited_count: 0,
   }
+  st = set_status(st, "Loading...")
 
   start_url := "https://example.com"
   if nargs() > 1 {
@@ -348,6 +385,13 @@ fn main() !io {
     eprint("Failed to connect to Wayland wl_shm host\n")
     exit(1)
   }
+
+  // Event + POST buffers must survive page loads too: they were
+  // allocated after page_mark, so navigation arena_reset reclaimed
+  // them and later polls wrote event words into the parsed doc.
+  ev := alloc(i64, 4)
+  empty_post := alloc(u8, 1)
+  empty_post[0] = 0
 
   // Watermark 1: Everything above this survives across page loads
   page_mark := arena_mark()
@@ -365,13 +409,9 @@ fn main() !io {
     img_disp_h: alloc(i64, 1),
   }
 
-  ev := alloc(i64, 4)
-  empty_post := alloc(u8, 1)
-  empty_post[0] = 0
-
   for st.running {
     // 2. NAVIGATION CYCLE: Reclaims old HTML + GistDoc
-    if st.needs_nav {
+    if st.needs_nav && st.loading_shown {
       arena_reset(page_mark)
       st.scroll_idx = 0
 
@@ -379,16 +419,19 @@ fn main() !io {
       match res {
         Ok(html) => {
           active_doc = parse_gist(html)
-          fetch_images(active_doc, st.url_buf, st.url_len)
+          fetch_images(active_doc, st.url_buf, st.url_len, 0)
+          st = set_status(st, "Loaded - click a turquoise link to follow it")
         }
         Err(msg) => {
-          active_doc = parse_gist("<h1>Fetch Error</h1><p>Unable to load page.</p>")
+          active_doc = parse_gist("<h1>Fetch Error</h1><p>Unable to load page. Check the address and try Go again.</p>")
+          st = set_status(st, "Fetch failed - check address, press Go to retry")
         }
       }
 
       // Watermark 2: Lock parsed GistDoc; frame resets reclaim .tui + tokui
       frame_mark = arena_mark()
       st.needs_nav = false
+      st.loading_shown = false
       st.needs_redraw = true
     }
 
@@ -396,7 +439,7 @@ fn main() !io {
     if st.needs_redraw {
       arena_reset(frame_mark)
 
-      tui_src := emit_tui(active_doc, st.url_buf, st.url_len, EmitView{scroll_idx:st.scroll_idx, win_w:st.win_w, win_h:st.win_h})
+      tui_src := emit_tui(active_doc, st.url_buf, st.url_len, EmitView{scroll_idx:st.scroll_idx, win_w:st.win_w, win_h:st.win_h, status:sub(st.status_buf, 0, st.status_len), hover_idx:st.hover_idx, visited:sub(st.visited, 0, st.visited_count)})
       pixels := sub(st.frame_rgba, 0, st.win_w * st.win_h * 4)
 
       // Compile .tui & paint RGBA via tokui.tok (adjust to exact tu_* wrapper)
@@ -404,6 +447,7 @@ fn main() !io {
         wl_host_present(pixels, st.win_w, st.win_h)
       }
       st.needs_redraw = false
+      if st.needs_nav { st.loading_shown = true }
     }
 
     // 4. EVENT LOOP
@@ -417,29 +461,69 @@ fn main() !io {
           st.win_h = ev[2]
           st.needs_redraw = true
         }
-      } else if etype == 3 { // Scroll (dy)
-        st.scroll_idx += ev[1]
+      } else if etype == 3 { // Scroll (dy, axis units ~15/notch)
+        dy := ev[1]
+        if dy > 3 { dy = 3 }
+        if dy < -3 { dy = -3 }
+        st.scroll_idx += dy
         if st.scroll_idx < 0 { st.scroll_idx = 0 }
         if active_doc.node_count > 0 && st.scroll_idx >= active_doc.node_count {
           st.scroll_idx = active_doc.node_count - 1
         }
+        fetch_images(active_doc, st.url_buf, st.url_len, st.scroll_idx)
         st.needs_redraw = true
       } else if etype == 4 { // Click (x, y)
         hit_id := tu_hit_test(ev[1], ev[2])
+        eprint("gist click x="); eprint(ev[1]); eprint(" y="); eprint(ev[2])
+        eprint(" hit="); eprint(hit_id); eprint("\n")
         if str_eq(hit_id, "nav_back") {
           st = load_history(st, st.hist_idx - 1)
+          st = set_status(st, "Loading...")
+          st.needs_redraw = true
         } else if str_eq(hit_id, "nav_fwd") {
           st = load_history(st, st.hist_idx + 1)
-        } else if str_eq(hit_id, "nav_go") {
-          st = push_history(st)
+          st = set_status(st, "Loading...")
+          st.needs_redraw = true
+        } else if str_eq(hit_id, "nav_go") || str_eq(hit_id, "nav_reload") {
+          if str_eq(hit_id, "nav_go") { st = push_history(st) }
           st.needs_nav = true
+          st.loading_shown = false
+          st = set_status(st, "Loading...")
+          st.needs_redraw = true
+        } else if str_eq(hit_id, "url_bar") {
+          st = set_status(st, "Type an address, Enter or Go to load it")
+          st.needs_redraw = true
         } else if starts_with(hit_id, "link_") {
           idx := parse_trailing_int(hit_id, 5)
           if idx >= 0 && idx < active_doc.node_count {
             node := active_doc.nodes[idx]
-            st = apply_href(st, active_doc.text_pool, node.target_off, node.target_len)
-            st.needs_nav = true
+            href := sub(active_doc.text_pool, node.target_off, node.target_off + node.target_len)
+            if len(resolve_url(st.url_buf, st.url_len, href)) == 0 {
+              st = set_status(st, "That link is not a web address gist can follow")
+              st.needs_redraw = true
+            } else {
+              if st.visited_count < 128 {
+                st.visited[st.visited_count] = link_hash(active_doc.text_pool, node.target_off, node.target_len)
+                st.visited_count += 1
+              }
+              st = apply_href(st, active_doc.text_pool, node.target_off, node.target_len)
+              st.needs_nav = true
+              st.loading_shown = false
+              st = set_status(st, "Loading link...")
+              st.needs_redraw = true
+            }
           }
+        } else if starts_with(hit_id, "btn_") || starts_with(hit_id, "in_") {
+          st = set_status(st, "Forms are read-only in gist for now")
+          st.needs_redraw = true
+        }
+      } else if etype == 8 { // Hover (x, y): link highlight state
+        hit_id := tu_hit_test(ev[1], ev[2])
+        new_hover := -1
+        if starts_with(hit_id, "link_") { new_hover = parse_trailing_int(hit_id, 5) }
+        if new_hover != st.hover_idx {
+          st.hover_idx = new_hover
+          st.needs_redraw = true
         }
       } else if etype == 5 { // Printable ASCII typed into URL bar
         ch := u8(ev[1])
@@ -452,6 +536,9 @@ fn main() !io {
         if st.url_len > 0 {
           st = push_history(st)
           st.needs_nav = true
+          st.loading_shown = false
+          st = set_status(st, "Loading...")
+          st.needs_redraw = true
         }
       } else if etype == 7 { // Backspace
         if st.url_len > 0 {
@@ -476,16 +563,4 @@ fn tu_compile_and_paint(src:[]u8, w:i64, h:i64, pixels:[]u8) -> i64 !io {
     y += len(rows) / (w * 4)
   }
   ret 0
-}
-fn tu_hit_test(x:i64, y:i64) -> []u8 {
-  best := -1
-  best_area := 0
-  for i in 0..g_nnodes {
-    if n_dlen[i] > 0 && x >= n_x[i] && x < n_x[i] + n_rw[i] && y >= n_y[i] && y < n_y[i] + n_rh[i] {
-      area := n_rw[i] * n_rh[i]
-      if best < 0 || area <= best_area { best = i; best_area = area }
-    }
-  }
-  if best < 0 { ret "" }
-  ret sub(g_pool, n_doff[best], n_doff[best] + n_dlen[best])
 }
