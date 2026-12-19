@@ -191,6 +191,19 @@ fn main() !io {
     }
     fails += check("close is red ring only",
       close_rings == 1 && close_fill_or_x == 0)
+    // Window controls (Erin 2026-12-19): minimize vibrant
+    // blue line, maximize violet square outline.
+    min_blue := 0
+    max_violet := 0
+    for i in 0..g_nops {
+      if o_kind[i] == 0 && o_col[i] == P_VIBRANT_BLUE &&
+         o_y[i] < 40 && o_x[i] > 880 { min_blue += 1 }
+      if o_col[i] == C_PURPLE && o_y[i] < 40 && o_x[i] > 900 {
+        max_violet += 1
+      }
+    }
+    fails += check("minimize vibrant blue, maximize violet",
+      min_blue >= 1 && max_violet >= 1)
     ap := alloc(u8, 960 * 640 * 3 + 64)
     ahdr := "P6\n960 640\n255\n"
     for i in 0..len(ahdr) { ap[i] = ahdr[i] }
