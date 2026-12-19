@@ -109,8 +109,9 @@ and zero leaf overlaps.
   `third_party/stb_image.h` (public domain / MIT, license in file)
 - `tokui.tok`, `font.tok` — vendored tok-ui + Tok Mono (local
   tweaks: blue link / soft-violet strong labels, near-black
-  dark-reader palette)
+  dark-reader palette, close control as a hollow red ring)
 
-Window controls (minimize / maximize / close, top-right), titlebar
+Window controls (minimize / maximize / close, top-right; close
+is just a red O — ring outline, no X, no fill), titlebar
 drag, and edge resize are handled in the Wayland shim, hit-tested
 against the geometry tokui paints.

@@ -173,6 +173,24 @@ fn main() !io {
   art_src := emit_tui(doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640, status:"Loaded", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
   if tu_compile(art_src, "", 960, 640) == 0 {
     tu_paint()
+    // Close control is just a red O: one full danger ring,
+    // no filled danger circle and no X lines over it.
+    close_rings := 0
+    close_fill_or_x := 0
+    for i in 0..g_nops {
+      if o_kind[i] == 5 && o_col[i] == C_DANGER &&
+         o_aux[i] == 1 && o_scale[i] == 2 {
+        close_rings += 1
+      }
+      if o_kind[i] == 4 && o_col[i] == C_DANGER {
+        close_fill_or_x += 1
+      }
+      if o_kind[i] == 3 && o_x[i] >= 930 && o_y[i] < 40 {
+        close_fill_or_x += 1
+      }
+    }
+    fails += check("close is red ring only",
+      close_rings == 1 && close_fill_or_x == 0)
     ap := alloc(u8, 960 * 640 * 3 + 64)
     ahdr := "P6\n960 640\n255\n"
     for i in 0..len(ahdr) { ap[i] = ahdr[i] }
