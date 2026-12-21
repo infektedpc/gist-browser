@@ -47,12 +47,18 @@ generous spacing).
 
 What is kept: title and heading hierarchy, paragraphs with
 strong/em emphasis, every link (blue, clickable, hover and
-visited states, including nav/footer links), every image
-(lazy-fetched by scroll window, downscaled on decode, alt
-caption fallback only on fetch/decode failure), bullet and
-numbered lists, blockquotes, rules, code blocks, basic tables,
-forms (inputs/buttons), images with captions, media posters.
-Entities are decoded; relative URLs resolve against the page.
+visited states, including nav/footer, icon-only and
+image-only links, labelled by aria-label/title/alt/href when
+they have no text), every image (lazy-fetched by scroll
+window, downscaled on decode, alt caption fallback only on
+fetch/decode failure; `srcset`/`<picture>`/lazy-load
+`data-src` sources are honoured, picking the smallest
+candidate at least 640px wide, and a decodable format wins
+over WebP/AVIF/SVG), bullet and numbered lists, blockquotes,
+rules, code blocks, basic tables, forms (inputs/buttons,
+including empty ones), images with captions, media posters.
+Entities are decoded; relative URLs resolve against the page
+or its `<base href>`, with `./`/`../`/query-only handling.
 
 Text-first sites (Hacker News, Wikipedia, example.com, articles)
 render well. JS bot-wall sites will show their challenge page —
@@ -81,18 +87,23 @@ clang -I build build/browser.s build/xdg-shell-protocol.c \
 ## Test
 
 ```sh
-# image fixture (any PNG; decoder downscales to 760px wide PAM)
-python3 -c "from PIL import Image; Image.new('RGB',(800,400),(200,40,40)).save('/tmp/gist-test.png')"
-# decode it with the shim via a tiny driver, or reuse an existing
-# /tmp/gist-test-img.pam produced the same way, then:
+# image fixture: a 760x380 PAM (the format tokui paints)
+python3 - <<'PY'
+w, h = 760, 380
+hdr = f"P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".encode()
+open('/tmp/gist-test-img.pam', 'wb').write(hdr + bytes([200, 40, 40, 255]) * w * h)
+PY
 python3 /path/to/tok-lang/tokc.py tests/render_harness.tok \
   --target x86_64 --exe -o /tmp/harness && /tmp/harness.elf
 ```
 
 The harness parses an article-like page (headings, lists, quote,
-table, images, video/audio), emits the tok-ui scene, compiles it,
-and asserts formatting/media nodes, image scaling, alt fallback,
-and zero leaf overlaps.
+table, images, video/audio), an HN-like table, and a robustness
+page (srcset/picture/lazy images, linked/icon links, quoted
+attributes, `<base href>`, empty form controls), emits the
+tok-ui scene, compiles it, and asserts formatting/media nodes,
+image scaling, alt fallback, click targets, URL resolution,
+and zero leaf overlaps. 65 checks.
 
 ## Layout
 

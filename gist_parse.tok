@@ -153,7 +153,7 @@ fn extract_attr_to_pool(a:AttrArgs) -> i64 {
 
   for i + alen + 2 < tag_end {
     prev := html[i - 1]
-    if is_space(prev) {
+    if is_space(prev) || prev == 47 {
       matched := true
       for j in 0..alen {
         if to_lower_ascii(html[i + j]) != attr_name[j] {
@@ -161,8 +161,13 @@ fn extract_attr_to_pool(a:AttrArgs) -> i64 {
           break
         }
       }
-      if matched && html[i + alen] == 61 { // '='
-        v := i + alen + 1
+      // Allow whitespace around '=' (href = "..."), but the
+      // next non-space must be '=' so "src" never matches
+      // "srcset" and "href" never matches "hreflang".
+      eq := i + alen
+      for eq < tag_end && is_space(html[eq]) { eq += 1 }
+      if matched && eq < tag_end && html[eq] == 61 { // '='
+        v := eq + 1
         for v < tag_end && is_space(html[v]) {
           v += 1
         }
@@ -201,6 +206,12 @@ fn extract_attr_to_pool(a:AttrArgs) -> i64 {
               v += 1
             }
           }
+          // Unquoted value in a self-closing tag: src=pic.png/>
+          // the trailing '/' is markup, not part of the URL
+          // (but a lone "/" href stays "/").
+          if quote != 34 && quote != 39 && v >= tag_end && p - pool_off > 1 && pool[p - 1] == 47 {
+            p -= 1
+          }
           out_len[0] = p - pool_off
           ret p
         }
@@ -229,6 +240,307 @@ fn pool_int(pool: []u8, off: i64, count: i64) -> i64 {
   ret v
 }
 
+// Case-insensitive prefix test on a pool slice.
+fn pool_starts_ci(pool: []u8, off: i64, count: i64, prefix: []u8) -> bool {
+  if count < len(prefix) { ret false }
+  for i in 0..len(prefix) {
+    if to_lower_ascii(pool[off + i]) != prefix[i] { ret false }
+  }
+  ret true
+}
+
+fn pool_contains_ci(pool: []u8, off: i64, count: i64, needle: []u8) -> bool {
+  if count < len(needle) { ret false }
+  for i in 0..count - len(needle) + 1 {
+    ok := true
+    for j in 0..len(needle) {
+      if to_lower_ascii(pool[off + i + j]) != needle[j] { ok = false }
+    }
+    if ok { ret true }
+  }
+  ret false
+}
+
+// A src that carries no fetchable picture: lazy-load pages park
+// one of these in src and the real URL in data-src/srcset.
+fn is_placeholder_src(pool: []u8, off: i64, count: i64) -> bool {
+  if count == 0 { ret true }
+  if pool_starts_ci(pool, off, count, "data:") { ret true }
+  if pool_starts_ci(pool, off, count, "about:") { ret true }
+  if pool_starts_ci(pool, off, count, "javascript:") { ret true }
+  if pool_starts_ci(pool, off, count, "blob:") { ret true }
+  ret false
+}
+
+// stb_image cannot decode these; an alt placeholder is honest,
+// and a srcset/picture fallback in a decodable format wins.
+fn url_undecodable(pool: []u8, off: i64, count: i64) -> bool {
+  exts := 0
+  for e in 0..3 {
+    ext := ".svg"
+    if e == 1 { ext = ".webp" }
+    if e == 2 { ext = ".avif" }
+    for i in 0..count - len(ext) + 1 {
+      ok := true
+      for j in 0..len(ext) {
+        if to_lower_ascii(pool[off + i + j]) != ext[j] { ok = false }
+      }
+      if ok {
+        after := i + len(ext)
+        if after == count || pool[off + after] == 63 || pool[off + after] == 35 {
+          exts += 1
+        }
+      }
+    }
+  }
+  ret exts > 0
+}
+
+// Pick one candidate from a srcset pool slice, compacting it to
+// pool[off..]. Light + beautiful: the smallest candidate at
+// least 640px wide (our decode cap), else the largest offered.
+// data: and undecodable-format candidates are skipped when any
+// alternative exists. Returns new pool offset; out_len[0]=len.
+fn pick_srcset(pool: []u8, off: i64, count: i64, out_len: []i64) -> i64 {
+  best_off := -1
+  best_len := 0
+  best_score := -1
+  i := 0
+  for i < count {
+    for i < count && (is_space(pool[off + i]) || pool[off + i] == 44) { i += 1 }
+    if i >= count { break }
+    url_start := i
+    for i < count && !is_space(pool[off + i]) && pool[off + i] != 44 { i += 1 }
+    url_len := i - url_start
+    // Descriptor up to the next comma: "800w", "2x", or none.
+    score := 640
+    num := 0
+    seen_num := false
+    for i < count && pool[off + i] != 44 {
+      c := pool[off + i]
+      if c >= 48 && c <= 57 {
+        num = num * 10 + i64(c - 48)
+        seen_num = true
+      } else if c == 119 && seen_num { // 'w'
+        score = num
+      } else if c == 120 && seen_num { // 'x'
+        score = num * 640
+      }
+      i += 1
+    }
+    if url_len == 0 { continue }
+    if is_placeholder_src(pool, off + url_start, url_len) { continue }
+    if url_undecodable(pool, off + url_start, url_len) { continue }
+    take := false
+    if best_off < 0 { take = true }
+    else if score >= 640 && (best_score < 640 || score < best_score) { take = true }
+    else if score < 640 && best_score < 640 && score > best_score { take = true }
+    if take {
+      best_off = url_start
+      best_len = url_len
+      best_score = score
+    }
+  }
+  if best_off < 0 {
+    out_len[0] = 0
+    ret off
+  }
+  for k in 0..best_len { pool[off + k] = pool[off + best_off + k] }
+  out_len[0] = best_len
+  ret off + best_len
+}
+
+// Copy src[off..off+count] to dst, encoding spaces as %20.
+struct UrlCopy { dst: []u8, dst_off: i64, src: []u8, off: i64, count: i64 }
+fn copy_url_enc(a: UrlCopy) -> i64 {
+  p := a.dst_off
+  dst := a.dst
+  for i in 0..a.count {
+    c := a.src[a.off + i]
+    if c == 32 {
+      dst[p] = 37; dst[p + 1] = 50; dst[p + 2] = 48
+      p += 3
+    } else {
+      dst[p] = c
+      p += 1
+    }
+  }
+  ret p
+}
+
+// Normalise a URL path into dst: resolve "." / ".." segments,
+// collapse duplicate slashes, always lead with '/'.
+fn normalize_path(a: UrlCopy) -> i64 {
+  dst := a.dst
+  src := a.src
+  off := a.off
+  count := a.count
+  seg_starts := alloc(i64, 128)
+  depth := 0
+  p := a.dst_off
+  trailing := count > 0 && src[off + count - 1] == 47
+  i := 0
+  for i < count {
+    for i < count && src[off + i] == 47 { i += 1 }
+    if i >= count { break }
+    seg_start := i
+    for i < count && src[off + i] != 47 { i += 1 }
+    seg_len := i - seg_start
+    if seg_len == 1 && src[off + seg_start] == 46 {
+      if i >= count { trailing = true }
+      continue
+    }
+    if seg_len == 2 && src[off + seg_start] == 46 && src[off + seg_start + 1] == 46 {
+      if depth > 0 {
+        depth -= 1
+        p = seg_starts[depth]
+      }
+      if i >= count { trailing = true }
+      continue
+    }
+    if depth < 128 {
+      seg_starts[depth] = p
+      depth += 1
+    }
+    dst[p] = 47
+    p += 1
+    p = copy_url_enc(UrlCopy{dst:dst, dst_off:p, src:src, off:off + seg_start, count:seg_len})
+  }
+  if p == a.dst_off {
+    dst[p] = 47
+    p += 1
+  } else if trailing && dst[p - 1] != 47 {
+    dst[p] = 47
+    p += 1
+  }
+  ret p
+}
+
+// Resolve href/src against the page (or <base>) URL. Handles
+// absolute http(s) any case, protocol-relative, root-relative,
+// query-only, and plain relative paths with ./ ../ segments.
+// Whitespace around the URL is trimmed, spaces inside encoded,
+// fragments dropped. Empty for non-http schemes (mailto:,
+// data:, javascript:, tel:) so callers can skip them honestly.
+fn resolve_url(base: []u8, base_len: i64, href: []u8) -> []u8 {
+  h_off := 0
+  h_len := len(href)
+  for h_len > 0 && is_space(href[h_off]) { h_off += 1; h_len -= 1 }
+  for h_len > 0 && is_space(href[h_off + h_len - 1]) { h_len -= 1 }
+  for i in 0..h_len {
+    if href[h_off + i] == 35 { h_len = i; break }
+  }
+  if h_len == 0 { ret "" }
+  // Split href path / query.
+  q_off := -1
+  for i in 0..h_len {
+    if href[h_off + i] == 63 { q_off = i; break }
+  }
+  path_len := h_len
+  if q_off >= 0 { path_len = q_off }
+  // Scheme present? ':' before any '/' or '?'.
+  colon := -1
+  for i in 0..path_len {
+    c := href[h_off + i]
+    if c == 47 { break }
+    if c == 58 { colon = i; break }
+  }
+  out := alloc(u8, base_len + h_len * 3 + 64)
+  if colon > 0 {
+    is_http := (colon == 4 && pool_starts_ci(href, h_off, h_len, "http"))
+      || (colon == 5 && pool_starts_ci(href, h_off, h_len, "https"))
+    if !is_http { ret "" }
+    rest := colon + 1
+    if rest + 1 < path_len && href[h_off + rest] == 47 && href[h_off + rest + 1] == 47 {
+      auth_end := rest + 2
+      for auth_end < path_len && href[h_off + auth_end] != 47 { auth_end += 1 }
+      p := copy_url_enc(UrlCopy{dst:out, dst_off:0, src:href, off:h_off, count:colon})
+      for k in 0..colon { out[k] = to_lower_ascii(out[k]) }
+      out[p] = 58; out[p + 1] = 47; out[p + 2] = 47
+      p += 3
+      p = copy_url_enc(UrlCopy{dst:out, dst_off:p, src:href, off:h_off + rest + 2, count:auth_end - rest - 2})
+      p = normalize_path(UrlCopy{dst:out, dst_off:p, src:href, off:h_off + auth_end, count:path_len - auth_end})
+      if q_off >= 0 { p = copy_url_enc(UrlCopy{dst:out, dst_off:p, src:href, off:h_off + q_off, count:h_len - q_off}) }
+      ret sub(out, 0, p)
+    }
+    ret sub(href, h_off, h_off + h_len)
+  }
+  // Base anatomy: scheme://authority/path (query/frag ignored).
+  b_colon := -1
+  for i in 0..base_len {
+    if base[i] == 58 { b_colon = i; break }
+    if base[i] == 47 { break }
+  }
+  origin_end := 0
+  if b_colon > 0 && b_colon + 2 < base_len && base[b_colon + 1] == 47 && base[b_colon + 2] == 47 {
+    origin_end = base_len
+    for i in b_colon + 3..base_len {
+      if base[i] == 47 || base[i] == 63 || base[i] == 35 { origin_end = i; break }
+    }
+  }
+  bpath_off := origin_end
+  bpath_len := 0
+  if origin_end > 0 && origin_end < base_len && base[origin_end] == 47 {
+    bpath_len = base_len - origin_end
+    for i in 0..bpath_len {
+      c := base[origin_end + i]
+      if c == 63 || c == 35 { bpath_len = i; break }
+    }
+  }
+  if path_len >= 2 && href[h_off] == 47 && href[h_off + 1] == 47 {
+    auth_end := 2
+    for auth_end < path_len && href[h_off + auth_end] != 47 { auth_end += 1 }
+    p := 0
+    if b_colon > 0 {
+      p = copy_url_enc(UrlCopy{dst:out, dst_off:0, src:base, off:0, count:b_colon + 1})
+    } else {
+      p = copy_url_enc(UrlCopy{dst:out, dst_off:0, src:"https:", off:0, count:6})
+    }
+    out[p] = 47; out[p + 1] = 47
+    p += 2
+    p = copy_url_enc(UrlCopy{dst:out, dst_off:p, src:href, off:h_off + 2, count:auth_end - 2})
+    p = normalize_path(UrlCopy{dst:out, dst_off:p, src:href, off:h_off + auth_end, count:path_len - auth_end})
+    if q_off >= 0 { p = copy_url_enc(UrlCopy{dst:out, dst_off:p, src:href, off:h_off + q_off, count:h_len - q_off}) }
+    ret sub(out, 0, p)
+  }
+  if path_len > 0 && href[h_off] == 47 {
+    p := copy_url_enc(UrlCopy{dst:out, dst_off:0, src:base, off:0, count:origin_end})
+    p = normalize_path(UrlCopy{dst:out, dst_off:p, src:href, off:h_off, count:path_len})
+    if q_off >= 0 { p = copy_url_enc(UrlCopy{dst:out, dst_off:p, src:href, off:h_off + q_off, count:h_len - q_off}) }
+    ret sub(out, 0, p)
+  }
+  if path_len == 0 {
+    // Query-only: keep the base path, replace its query.
+    p := copy_url_enc(UrlCopy{dst:out, dst_off:0, src:base, off:0, count:origin_end})
+    if bpath_len > 0 {
+      p = normalize_path(UrlCopy{dst:out, dst_off:p, src:base, off:bpath_off, count:bpath_len})
+    } else {
+      out[p] = 47
+      p += 1
+    }
+    if q_off >= 0 { p = copy_url_enc(UrlCopy{dst:out, dst_off:p, src:href, off:h_off + q_off, count:h_len - q_off}) }
+    ret sub(out, 0, p)
+  }
+  // Plain relative: merge into the base directory, then normalise.
+  dir_len := 1
+  for i in 0..bpath_len {
+    if base[bpath_off + i] == 47 { dir_len = i + 1 }
+  }
+  merged := alloc(u8, dir_len + path_len + 8)
+  mp := 0
+  if bpath_len > 0 {
+    for i in 0..dir_len { merged[mp] = base[bpath_off + i]; mp += 1 }
+  } else {
+    merged[mp] = 47
+    mp += 1
+  }
+  for i in 0..path_len { merged[mp] = href[h_off + i]; mp += 1 }
+  p := copy_url_enc(UrlCopy{dst:out, dst_off:0, src:base, off:0, count:origin_end})
+  p = normalize_path(UrlCopy{dst:out, dst_off:p, src:merged, off:0, count:mp})
+  if q_off >= 0 { p = copy_url_enc(UrlCopy{dst:out, dst_off:p, src:href, off:h_off + q_off, count:h_len - q_off}) }
+  ret sub(out, 0, p)
+}
+
 fn is_link_kind(k: NodeKind) -> bool {
   match k {
     Link => { ret true }
@@ -241,7 +553,9 @@ fn is_link_kind(k: NodeKind) -> bool {
 fn parse_gist(html: []u8) -> GistDoc {
   hlen := len(html)
   max_nodes := 4096
-  pool := alloc(u8, hlen + hlen / 4 + 8192)
+  // Text + every extracted attribute copy lives here; an image
+  // tag may be probed for several candidate attributes.
+  pool := alloc(u8, hlen * 2 + 8192)
   nodes := alloc(GistNode, max_nodes)
   attr_len_slot := alloc(i64, 1)
 
@@ -270,13 +584,40 @@ fn parse_gist(html: []u8) -> GistDoc {
   in_table_row := false
   row_header := false
   media_node := -1
+  base_off := 0
+  base_len := 0
+  picture_depth := 0
+  pic_src_off := 0
+  pic_src_len := 0
+  anchor_depth := 0
+  anchor_off := 0
+  anchor_len := 0
+  anchor_label_off := 0
+  anchor_label_len := 0
+  btn_label_off := 0
+  btn_label_len := 0
+  anchor_img_linked := false
 
   for i < hlen {
     c := html[i]
 
     if c == 60 { // '<'
+      // Tag end, respecting quoted attribute values: a '>'
+      // inside title="a > b" must not truncate the tag and
+      // lose the href/src that follows it.
       tag_end := i + 1
-      for tag_end < hlen && html[tag_end] != 62 {
+      quote := 0
+      for tag_end < hlen {
+        c2 := html[tag_end]
+        if quote != 0 {
+          if i64(c2) == quote { quote = 0 }
+        } else if c2 == 62 {
+          break
+        } else if c2 == 34 || c2 == 39 {
+          k := tag_end - 1
+          for k > i && is_space(html[k]) { k -= 1 }
+          if html[k] == 61 { quote = i64(c2) }
+        }
         tag_end += 1
       }
 
@@ -373,21 +714,58 @@ fn parse_gist(html: []u8) -> GistDoc {
       // Flush pending text run before switching element state.
       // Table cells are the exception: they accumulate into the row.
       is_cell := match_tag_name(html, tag_pos, "td") || match_tag_name(html, tag_pos, "th")
-      if in_block && p_off > block_start && n_cnt < max_nodes && !is_cell && (chrome_depth == 0 || is_link_kind(cur_kind)) {
-        nodes[n_cnt] = GistNode {
-          kind: cur_kind,
-          text_off: block_start,
-          text_len: p_off - block_start,
-          target_off: cur_target_off,
-          target_len: cur_target_len,
-          form_id: cur_form_id,
-          level: cur_level,
-          aux_off: 0,
-          aux_len: 0,
-          img_w: 0,
-          img_h: 0,
+      if in_block && n_cnt < max_nodes && !is_cell && (chrome_depth == 0 || is_link_kind(cur_kind)) {
+        text_off := block_start
+        text_len := p_off - block_start
+        blank := true
+        for k in 0..text_len {
+          if pool[block_start + k] != 32 { blank = false }
         }
-        n_cnt += 1
+        // Every link appears: an icon/image-only link with no
+        // text gets its aria-label/title, else its href, as
+        // the clickable label instead of vanishing.
+        if blank && is_link_kind(cur_kind) && !anchor_img_linked
+          && !match_tag_name(html, tag_pos, "img") {
+          if anchor_label_len > 0 {
+            text_off = anchor_label_off
+            text_len = anchor_label_len
+            blank = false
+          } else if cur_target_len > 0 {
+            text_off = cur_target_off
+            text_len = cur_target_len
+            blank = false
+          }
+        }
+        // Blank button still appears (aria-label/title or a
+        // default label in the transpiler).
+        if blank {
+          match cur_kind {
+            Button => {
+              blank = false
+              text_off = btn_label_off
+              text_len = btn_label_len
+            }
+            Heading => {} Paragraph => {} Code => {} Link => {}
+            Input => {} ListItem => {} Quote => {} Rule => {}
+            TableRow => {} Image => {} Media => {}
+          }
+        }
+        if !blank {
+          nodes[n_cnt] = GistNode {
+            kind: cur_kind,
+            text_off: text_off,
+            text_len: text_len,
+            target_off: cur_target_off,
+            target_len: cur_target_len,
+            form_id: cur_form_id,
+            level: cur_level,
+            aux_off: 0,
+            aux_len: 0,
+            img_w: 0,
+            img_h: 0,
+          }
+          n_cnt += 1
+        }
         in_block = false
         cur_target_off = 0
         cur_target_len = 0
@@ -409,13 +787,28 @@ fn parse_gist(html: []u8) -> GistDoc {
           in_table_row = false
         } else if match_tag_name(html, tag_pos, "video") || match_tag_name(html, tag_pos, "audio") {
           media_node = -1
+        } else if match_tag_name(html, tag_pos, "a") {
+          if anchor_depth > 0 { anchor_depth -= 1 }
+          if anchor_depth == 0 { anchor_len = 0; anchor_label_len = 0 }
+        } else if match_tag_name(html, tag_pos, "picture") {
+          if picture_depth > 0 { picture_depth -= 1 }
+          pic_src_len = 0
         }
         if !is_cell {
           cur_kind = NodeKind.Paragraph
           cur_level = 0
         }
       } else {
-        if match_tag_name(html, tag_pos, "form") {
+        if match_tag_name(html, tag_pos, "base") {
+          if base_len == 0 {
+            base_off = p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"href", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            base_len = attr_len_slot[0]
+          }
+        } else if match_tag_name(html, tag_pos, "picture") {
+          picture_depth += 1
+          pic_src_len = 0
+        } else if match_tag_name(html, tag_pos, "form") {
           cur_form_id = next_form_id
           next_form_id += 1
           active_form_action_off = p_off
@@ -473,30 +866,86 @@ fn parse_gist(html: []u8) -> GistDoc {
           }
         } else if match_tag_name(html, tag_pos, "img") {
           if n_cnt < max_nodes {
-            src_off := p_off
-            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"src", pool:pool, pool_off:p_off, out_len:attr_len_slot})
-            src_len := attr_len_slot[0]
+            // Every image appears, downscaled not dropped.
+            // Source priority: <picture> source, srcset pick
+            // (smallest >=640w), real src, then lazy-load
+            // attributes when src is a data:/blank placeholder.
+            src_off := pic_src_off
+            src_len := pic_src_len
             if src_len == 0 {
-              src_off = p_off
-              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"data-src", pool:pool, pool_off:p_off, out_len:attr_len_slot})
-              src_len = attr_len_slot[0]
+              cand_off := p_off
+              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"srcset", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              if attr_len_slot[0] > 0 {
+                p_off = pick_srcset(pool, cand_off, attr_len_slot[0], attr_len_slot)
+                if attr_len_slot[0] > 0 { src_off = cand_off; src_len = attr_len_slot[0] }
+              }
+            }
+            if src_len == 0 {
+              cand_off := p_off
+              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"src", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              if !is_placeholder_src(pool, cand_off, attr_len_slot[0]) {
+                src_off = cand_off; src_len = attr_len_slot[0]
+              }
+            }
+            if src_len == 0 {
+              for lazy in 0..4 {
+                attr := "data-src"
+                if lazy == 1 { attr = "data-lazy-src" }
+                if lazy == 2 { attr = "data-original" }
+                if lazy == 3 { attr = "data-srcset" }
+                cand_off := p_off
+                p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:attr, pool:pool, pool_off:p_off, out_len:attr_len_slot})
+                if attr_len_slot[0] > 0 && lazy == 3 {
+                  p_off = pick_srcset(pool, cand_off, attr_len_slot[0], attr_len_slot)
+                }
+                if attr_len_slot[0] > 0 && !is_placeholder_src(pool, cand_off, attr_len_slot[0]) {
+                  src_off = cand_off; src_len = attr_len_slot[0]
+                  break
+                }
+              }
             }
             alt_off := p_off
             p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"alt", pool:pool, pool_off:p_off, out_len:attr_len_slot})
             alt_len := attr_len_slot[0]
+            if alt_len == 0 {
+              alt_off = p_off
+              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"title", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              alt_len = attr_len_slot[0]
+            }
+            if alt_len == 0 {
+              alt_off = p_off
+              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"aria-label", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              alt_len = attr_len_slot[0]
+            }
             w_off := p_off
             p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"width", pool:pool, pool_off:p_off, out_len:attr_len_slot})
             decl_w := pool_int(pool, w_off, attr_len_slot[0])
             h_off := p_off
             p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"height", pool:pool, pool_off:p_off, out_len:attr_len_slot})
             decl_h := pool_int(pool, h_off, attr_len_slot[0])
-            if src_len > 0 {
+            // Node even with no fetchable src: placeholder card
+            // with alt text beats a silently dropped image.
+            nodes[n_cnt] = GistNode {
+              kind: NodeKind.Image, text_off: alt_off, text_len: alt_len,
+              target_off: src_off, target_len: src_len, form_id: 0,
+              level: 0, aux_off: 0, aux_len: 0, img_w: decl_w, img_h: decl_h,
+            }
+            n_cnt += 1
+            // Linked image: the picture plus a clickable link
+            // row (alt / aria-label / href), so thumbnail links
+            // are followable, not just visible.
+            if anchor_depth > 0 && anchor_len > 0 && n_cnt < max_nodes {
+              lbl_off := alt_off
+              lbl_len := alt_len
+              if lbl_len == 0 { lbl_off = anchor_label_off; lbl_len = anchor_label_len }
+              if lbl_len == 0 { lbl_off = anchor_off; lbl_len = anchor_len }
               nodes[n_cnt] = GistNode {
-                kind: NodeKind.Image, text_off: alt_off, text_len: alt_len,
-                target_off: src_off, target_len: src_len, form_id: 0,
-                level: 0, aux_off: 0, aux_len: 0, img_w: decl_w, img_h: decl_h,
+                kind: NodeKind.Link, text_off: lbl_off, text_len: lbl_len,
+                target_off: anchor_off, target_len: anchor_len, form_id: 0,
+                level: 0, aux_off: 0, aux_len: 0, img_w: 0, img_h: 0,
               }
               n_cnt += 1
+              anchor_img_linked = true
             }
           }
         } else if match_tag_name(html, tag_pos, "video") || match_tag_name(html, tag_pos, "audio") {
@@ -527,6 +976,32 @@ fn parse_gist(html: []u8) -> GistDoc {
             p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"src", pool:pool, pool_off:p_off, out_len:attr_len_slot})
             nodes[media_node].target_off = src_off
             nodes[media_node].target_len = attr_len_slot[0]
+          } else if picture_depth > 0 && pic_src_len == 0 {
+            // <picture><source srcset type="image/webp"><img>
+            // Skip formats stb cannot decode so the <img>
+            // fallback (usually jpeg/png) is what we fetch.
+            type_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"type", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            type_len := attr_len_slot[0]
+            bad_type := pool_contains_ci(pool, type_off, type_len, "webp")
+              || pool_contains_ci(pool, type_off, type_len, "avif")
+              || pool_contains_ci(pool, type_off, type_len, "svg")
+            if !bad_type {
+              cand_off := p_off
+              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"srcset", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              if attr_len_slot[0] > 0 {
+                p_off = pick_srcset(pool, cand_off, attr_len_slot[0], attr_len_slot)
+              }
+              if attr_len_slot[0] == 0 {
+                cand_off = p_off
+                p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"src", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              }
+              if attr_len_slot[0] > 0 && !is_placeholder_src(pool, cand_off, attr_len_slot[0])
+                && !url_undecodable(pool, cand_off, attr_len_slot[0]) {
+                pic_src_off = cand_off
+                pic_src_len = attr_len_slot[0]
+              }
+            }
           }
         } else if match_tag_name(html, tag_pos, "table") {
           // rows handled below
@@ -558,6 +1033,18 @@ fn parse_gist(html: []u8) -> GistDoc {
           cur_target_off = p_off
           p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"href", pool:pool, pool_off:p_off, out_len:attr_len_slot})
           cur_target_len = attr_len_slot[0]
+          anchor_off = cur_target_off
+          anchor_len = cur_target_len
+          anchor_depth += 1
+          anchor_img_linked = false
+          anchor_label_off = p_off
+          p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"aria-label", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+          anchor_label_len = attr_len_slot[0]
+          if anchor_label_len == 0 {
+            anchor_label_off = p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"title", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            anchor_label_len = attr_len_slot[0]
+          }
           cur_kind = NodeKind.Link
           block_start = p_off
           in_block = true
@@ -569,6 +1056,17 @@ fn parse_gist(html: []u8) -> GistDoc {
             ph_off := p_off
             p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"placeholder", pool:pool, pool_off:p_off, out_len:attr_len_slot})
             ph_len := attr_len_slot[0]
+            if ph_len == 0 {
+              // Submit buttons etc: value=/aria-label is the label.
+              ph_off = p_off
+              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"value", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              ph_len = attr_len_slot[0]
+            }
+            if ph_len == 0 {
+              ph_off = p_off
+              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"aria-label", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              ph_len = attr_len_slot[0]
+            }
             nodes[n_cnt] = GistNode {
               kind: NodeKind.Input, text_off: ph_off, text_len: ph_len,
               target_off: name_off, target_len: name_len, form_id: cur_form_id,
@@ -580,6 +1078,14 @@ fn parse_gist(html: []u8) -> GistDoc {
           cur_kind = NodeKind.Button
           cur_target_off = active_form_action_off
           cur_target_len = active_form_action_len
+          btn_label_off = p_off
+          p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"aria-label", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+          btn_label_len = attr_len_slot[0]
+          if btn_label_len == 0 {
+            btn_label_off = p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"title", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            btn_label_len = attr_len_slot[0]
+          }
           block_start = p_off
           in_block = true
         } else if match_tag_name(html, tag_pos, "p") || match_tag_name(html, tag_pos, "div")
@@ -643,11 +1149,17 @@ fn parse_gist(html: []u8) -> GistDoc {
     }
   }
 
-  if in_block && p_off > block_start && n_cnt < max_nodes {
+  if in_block && n_cnt < max_nodes && (p_off > block_start || is_link_kind(cur_kind)) {
+    eof_off := block_start
+    eof_len := p_off - block_start
+    if eof_len == 0 && is_link_kind(cur_kind) {
+      if anchor_label_len > 0 { eof_off = anchor_label_off; eof_len = anchor_label_len }
+      else { eof_off = cur_target_off; eof_len = cur_target_len }
+    }
     nodes[n_cnt] = GistNode {
       kind: cur_kind,
-      text_off: block_start,
-      text_len: p_off - block_start,
+      text_off: eof_off,
+      text_len: eof_len,
       target_off: cur_target_off,
       target_len: cur_target_len,
       form_id: cur_form_id,
@@ -673,10 +1185,12 @@ fn parse_gist(html: []u8) -> GistDoc {
     pool_len: p_off,
     nodes: nodes,
     node_count: n_cnt,
-    img_path_pool: alloc(u8, 8192),
+    img_path_pool: alloc(u8, 32768),
     img_path_off: img_path_off,
     img_path_len: img_path_len,
     img_disp_w: img_disp_w,
     img_disp_h: img_disp_h,
+    base_off: base_off,
+    base_len: base_len,
   }
 }

@@ -33,6 +33,25 @@ fn check(name: []u8, cond: bool) -> i64 !io {
   ret 1
 }
 
+fn slice_eq(a: []u8, b: []u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) {
+    if a[i] != b[i] { ret false }
+  }
+  ret true
+}
+
+// Exact node target (image src / link href) present?
+fn doc_has_target(doc: GistDoc, expected: []u8) -> bool {
+  for idx in 0..doc.node_count {
+    node := doc.nodes[idx]
+    if slice_eq(sub(doc.text_pool, node.target_off, node.target_off + node.target_len), expected) {
+      ret true
+    }
+  }
+  ret false
+}
+
 fn main() !io {
   fails := 0
   html := "<html><head><title>RedHat&#x27;s Big Story</title></head><body><h1>Main Heading</h1><h2>Section Two</h2><h3>Sub Point</h3><p>Intro paragraph with <strong>strong words</strong> and a <a href=\"/story/1\">relative link</a> inside it.</p><ul><li>First bullet</li><li>Second bullet</li></ul><ol><li>Step one</li><li>Step two</li></ol><blockquote><p>Quoted wisdom here.</p></blockquote><hr><pre>code line one\ncode line two</pre><table><tr><th>Name</th><th>Value</th></tr><tr><td>alpha</td><td>42</td></tr></table><img src=\"pic.png\" alt=\"A red picture\" width=\"800\" height=\"400\"><img src=\"missing.png\" alt=\"Gone picture\"><video poster=\"poster.jpg\" title=\"Demo clip\"><source src=\"clip.mp4\"></video><audio src=\"song.mp3\" title=\"Theme song\"></audio><p>Closing paragraph.</p></body></html>"
@@ -314,6 +333,57 @@ fn main() !io {
     ly += nr2
   }
   writefile("/tmp/gist_loading.ppm", sub(lp, 0, lpp))
+  // Robustness stage: srcset/picture/lazy images, linked
+  // images, icon links, quoted '>' + spaced '=', <base>,
+  // empty form controls. Every image/link must appear.
+  rob := "<html><head><base href=\"/static/\"></head><body><p><a title=\"a > b\" href = \"/quoted\">Quoted link</a></p><a href=\"/thumb\"><img src=\"thumb.jpg\" alt=\"Thumb alt\"></a><a href=\"/icon\" aria-label=\"Icon label\"></a><img src=\"data:image/gif;base64,R0l\" data-src=\"lazy.jpg\" alt=\"Lazy\"><img srcset=\"small.jpg 320w, mid.jpg 800w, huge.jpg 2000w\" alt=\"Srcset\"><img srcset=\"a.webp 800w, b.jpg 800w\" alt=\"Webp alt\"><picture><source type=\"image/webp\" srcset=\"pic.webp 800w\"><img src=\"pic.jpg\" alt=\"Pic\"></picture><picture><source srcset=\"pic2-400.jpg 400w, pic2-900.jpg 900w\"><img src=\"pic2.jpg\" alt=\"Pic2\"></picture><img alt=\"No src alt\"><form><input name=\"q\"><input type=\"submit\" value=\"Search now\"><button></button></form></body></html>"
+  rob_doc := parse_gist(rob)
+  rob_imgs := 0
+  rob_links := 0
+  rob_inputs := 0
+  rob_btns := 0
+  for idx in 0..rob_doc.node_count {
+    node := rob_doc.nodes[idx]
+    match node.kind {
+      Image => { rob_imgs += 1 }
+      Link => { rob_links += 1 }
+      Input => { rob_inputs += 1 }
+      Button => { rob_btns += 1 }
+      Heading => {} Paragraph => {} Code => {} ListItem => {}
+      Quote => {} Rule => {} TableRow => {} Media => {}
+    }
+  }
+  print("robust imgs/links/inputs/btns ")
+  print(rob_imgs); print(" "); print(rob_links); print(" ")
+  print(rob_inputs); print(" "); print(rob_btns); print("\n")
+  fails += check("robust images=7", rob_imgs == 7)
+  fails += check("robust links=3 (quoted+thumb+icon)", rob_links == 3)
+  fails += check("robust inputs=2 button=1", rob_inputs == 2 && rob_btns == 1)
+  fails += check("base href parsed", rob_doc.base_len > 0 && contains(sub(rob_doc.text_pool, rob_doc.base_off, rob_doc.base_off + rob_doc.base_len), "/static/"))
+  fails += check("lazy data-src wins over data: placeholder", doc_has_target(rob_doc, "lazy.jpg"))
+  fails += check("srcset picks smallest >=640w", doc_has_target(rob_doc, "mid.jpg") && !doc_has_target(rob_doc, "huge.jpg"))
+  fails += check("srcset skips webp for jpg", doc_has_target(rob_doc, "b.jpg"))
+  fails += check("picture webp source falls back to img", doc_has_target(rob_doc, "pic.jpg"))
+  fails += check("picture srcset pick", doc_has_target(rob_doc, "pic2-900.jpg"))
+  rob_src := emit_tui(rob_doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200, status:"", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
+  fails += check("linked image clickable label", contains(rob_src, "Thumb alt"))
+  fails += check("icon link aria-label", contains(rob_src, "Icon label"))
+  fails += check("quoted-gt link kept", contains(rob_src, "Quoted link"))
+  fails += check("no-src image placeholder", contains(rob_src, "[image: No src alt]"))
+  fails += check("empty input labelled by name", contains(rob_src, "input \"q\""))
+  fails += check("submit value label", contains(rob_src, "Search now"))
+  fails += check("empty button labelled", contains(rob_src, "button \"button\""))
+  fails += check("robust tu_compile", tu_compile(rob_src, "", 960, 1200) == 0)
+  // URL resolution exactness.
+  page := "https://example.com/news/story.html?x=1"
+  fails += check("resolve ../", slice_eq(resolve_url(page, len(page), "../index.html"), "https://example.com/index.html"))
+  fails += check("resolve ./ + space", slice_eq(resolve_url(page, len(page), "./a b.html"), "https://example.com/news/a%20b.html"))
+  fails += check("resolve ?query keeps path", slice_eq(resolve_url(page, len(page), "?page=2"), "https://example.com/news/story.html?page=2"))
+  fails += check("resolve scheme case+trim+dots", slice_eq(resolve_url(page, len(page), "  HTTPS://Example.COM/a/../b  "), "https://Example.COM/b"))
+  fails += check("resolve mailto empty", slice_eq(resolve_url(page, len(page), "mailto:a@b.c"), ""))
+  fails += check("resolve protocol-relative dots", slice_eq(resolve_url(page, len(page), "//cdn.example.com/x/../y.jpg"), "https://cdn.example.com/y.jpg"))
+  base_url := resolve_url(page, len(page), "/static/")
+  fails += check("resolve via base href", slice_eq(resolve_url(base_url, len(base_url), "img.jpg"), "https://example.com/static/img.jpg"))
   print("fails ")
   print(fails)
   print("\n")

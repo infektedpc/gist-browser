@@ -262,12 +262,15 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         Rule => { keep = true }
         Image => { keep = true }
         Media => { keep = true }
+        // Links/inputs/buttons appear even with no text:
+        // a search box with no placeholder is still a search
+        // box, and every link must be clickable.
+        Link => { keep = true }
+        Input => { keep = true }
+        Button => { keep = true }
         Heading => {}
         Paragraph => {}
         Code => {}
-        Link => {}
-        Input => {}
-        Button => {}
         ListItem => {}
         Quote => {}
         TableRow => {}
@@ -321,7 +324,11 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
       }
       Link => {
         p = emit_str(out, p, "          label \"")
-        p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+        if tlen > 0 {
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+        } else {
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+        }
         p = emit_str(out, p, "\" id=link_")
         p = emit_int(out, p, idx)
         if idx == view.hover_idx {
@@ -429,14 +436,24 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
       }
       Input => {
         p = emit_str(out, p, "          input \"")
-        p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+        if tlen > 0 {
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+        } else if node.target_len > 0 {
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+        } else {
+          p = emit_str(out, p, "text")
+        }
         p = emit_str(out, p, "\" id=in_")
         p = emit_int(out, p, idx)
         p = emit_str(out, p, " h=36\n")
       }
       Button => {
         p = emit_str(out, p, "          button \"")
-        p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+        if tlen > 0 {
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+        } else {
+          p = emit_str(out, p, "button")
+        }
         p = emit_str(out, p, "\" id=btn_")
         p = emit_int(out, p, idx)
         p = emit_str(out, p, " primary h=36\n")

@@ -1,6 +1,8 @@
 /* Image decode shim for gist-browser.
  *
- * Decodes PNG/JPEG/GIF/BMP/WebP/etc via vendored stb_image
+ * Decodes PNG/JPEG/GIF/BMP/etc (not WebP/AVIF/SVG — stb_image
+ * has no decoder for those; gist shows an alt placeholder and
+ * prefers a decodable srcset/picture fallback) via vendored stb_image
  * (third_party/stb_image.h, public domain / MIT dual license,
  * see the license block at the end of that file), scales down
  * to fit max_w x max_h, and writes a PAM (P7 RGB_ALPHA) image

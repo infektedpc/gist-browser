@@ -45,6 +45,9 @@ fn fetch_capped(a: FetchArgs) -> ![]u8 !io {
 struct BrowserState {
   url_buf: []u8,
   url_len: i64,
+  // Effective <base href> for the current page (len 0 = use url).
+  base_buf: []u8,
+  base_len: i64,
   hist_pool: []u8,
   hist_lens: []i64,
   hist_count: i64,
@@ -111,12 +114,20 @@ fn load_history(st: BrowserState, slot: i64) -> BrowserState {
   ret next
 }
 
-// Resolves href against current URL (absolute, //host, /path, relative)
+// Base that relative links/images resolve against: the page's
+// <base href> when it declared one, else the page URL itself.
+fn eff_base(st: BrowserState) -> []u8 {
+  if st.base_len > 0 { ret sub(st.base_buf, 0, st.base_len) }
+  ret sub(st.url_buf, 0, st.url_len)
+}
+
+// Resolves href against current base (absolute, //host, /path, relative)
 fn apply_href(st: BrowserState, pool: []u8, href_off: i64, href_len: i64) -> BrowserState {
   next := st
   if href_len <= 0 { ret next }
   href := sub(pool, href_off, href_off + href_len)
-  url := resolve_url(next.url_buf, next.url_len, href)
+  eb := eff_base(next)
+  url := resolve_url(eb, len(eb), href)
   if len(url) == 0 { ret next }
   n := len(url)
   if n > 511 { n = 511 }
@@ -162,71 +173,8 @@ fn str_eq(a: []u8, b: []u8) -> bool {
 // ============================================================================
 
 
-// Resolve href/src against the page URL. Handles absolute,
-// protocol-relative (//host), root-relative (/path), query/fragment
-// and plain relative paths (merged into the page's directory).
-// Returns a fresh slice, empty for non-http schemes (mailto:, data:,
-// javascript:, tel:) so callers can skip them honestly.
-fn resolve_url(base: []u8, base_len: i64, href: []u8) -> []u8 {
-  hlen := len(href)
-  if hlen == 0 { ret "" }
-  // Strip fragment for navigation/fetch purposes
-  end := hlen
-  for i in 0..hlen {
-    if href[i] == 35 { end = i; break }
-  }
-  if end == 0 { ret "" }
-  h := sub(href, 0, end)
-  // Absolute http(s)
-  if starts_with(h, "http://") || starts_with(h, "https://") {
-    ret h
-  }
-  // Other schemes: contains ':' before any '/'
-  for i in 0..len(h) {
-    if h[i] == 47 { break }
-    if h[i] == 58 { ret "" }
-  }
-  // Origin of base: scheme://host
-  slashes := 0
-  origin_end := base_len
-  for i in 0..base_len {
-    if base[i] == 47 {
-      slashes += 1
-      if slashes == 3 { origin_end = i; break }
-    }
-  }
-  out := alloc(u8, base_len + len(h) + 8)
-  if len(h) >= 2 && h[0] == 47 && h[1] == 47 {
-    // protocol-relative: keep base scheme
-    colon := 0
-    for i in 0..base_len {
-      if base[i] == 58 { colon = i; break }
-    }
-    p := copy_bytes(CopyArgs{dst:out, dst_off:0, src:base, src_off:0, count:colon + 1})
-    p = copy_bytes(CopyArgs{dst:out, dst_off:p, src:h, src_off:0, count:len(h)})
-    ret sub(out, 0, p)
-  }
-  if h[0] == 47 {
-    p := copy_bytes(CopyArgs{dst:out, dst_off:0, src:base, src_off:0, count:origin_end})
-    p = copy_bytes(CopyArgs{dst:out, dst_off:p, src:h, src_off:0, count:len(h)})
-    ret sub(out, 0, p)
-  }
-  // Relative: merge into base directory (up to last '/')
-  dir_end := origin_end
-  for i in 0..base_len {
-    if base[i] == 47 && i >= origin_end { dir_end = i + 1 }
-  }
-  if dir_end == origin_end {
-    p := copy_bytes(CopyArgs{dst:out, dst_off:0, src:base, src_off:0, count:origin_end})
-    out[p] = 47
-    p += 1
-    p = copy_bytes(CopyArgs{dst:out, dst_off:p, src:h, src_off:0, count:len(h)})
-    ret sub(out, 0, p)
-  }
-  p := copy_bytes(CopyArgs{dst:out, dst_off:0, src:base, src_off:0, count:dir_end})
-  p = copy_bytes(CopyArgs{dst:out, dst_off:p, src:h, src_off:0, count:len(h)})
-  ret sub(out, 0, p)
-}
+// resolve_url lives in gist_parse.tok so the render harness
+// can test it without the Wayland/curl externs.
 
 // Fetch + decode page images (and media posters) into PAM files
 // tokui can paint. Every image appears: no count/total cap.
@@ -275,8 +223,10 @@ fn fetch_images(doc: GistDoc, base: []u8, base_len: i64, start: i64) !io {
     href := sub(doc.text_pool, src_off, src_off + src_len)
     url := resolve_url(base, base_len, href)
     if len(url) == 0 { doc.img_path_off[idx] = -2; continue }
-    // Skip SVG: stb_image cannot decode it, placeholder is honest.
-    if len(url) >= 4 && url[len(url) - 4] == 46 && url[len(url) - 3] == 115 {
+    // Skip formats stb_image cannot decode (svg/webp/avif,
+    // with or without a query string): alt placeholder is
+    // honest, and no bytes are wasted fetching them.
+    if url_undecodable(url, 0, len(url)) {
       doc.img_path_off[idx] = -2
       continue
     }
@@ -318,7 +268,11 @@ fn fetch_images(doc: GistDoc, base: []u8, base_len: i64, start: i64) !io {
             ext := ".pam"
             pp = copy_bytes(CopyArgs{dst:path, dst_off:pp, src:ext, src_off:0, count:len(ext)})
             path_slice := sub(path, 0, pp)
-            if writefile(path_slice, sub(pam, 0, pam_len)) {
+            // Never write past the path pool on image-heavy
+            // pages: placeholder beats corrupting the doc.
+            if path_off + pp > len(doc.img_path_pool) {
+              doc.img_path_off[idx] = -2
+            } else if writefile(path_slice, sub(pam, 0, pam_len)) {
               doc.img_path_off[idx] = path_off
               doc.img_path_len[idx] = pp
               copy_bytes(CopyArgs{dst:doc.img_path_pool, dst_off:path_off, src:path, src_off:0, count:pp})
@@ -354,6 +308,8 @@ fn main() !io {
   st := BrowserState {
     url_buf: alloc(u8, 512),
     url_len: 0,
+    base_buf: alloc(u8, 512),
+    base_len: 0,
     hist_pool: alloc(u8, 64 * 512),
     hist_lens: alloc(i64, 64),
     hist_count: 0,
@@ -407,6 +363,8 @@ fn main() !io {
     img_path_len: alloc(i64, 1),
     img_disp_w: alloc(i64, 1),
     img_disp_h: alloc(i64, 1),
+    base_off: 0,
+    base_len: 0,
   }
 
   for st.running {
@@ -419,12 +377,28 @@ fn main() !io {
       match res {
         Ok(html) => {
           active_doc = parse_gist(html)
-          fetch_images(active_doc, st.url_buf, st.url_len, 0)
+          // Honour <base href>: relative links/images resolve
+          // against it, not the page URL. Stored in the
+          // persistent base_buf (survives arena resets).
+          st.base_len = 0
+          if active_doc.base_len > 0 {
+            bhref := sub(active_doc.text_pool, active_doc.base_off, active_doc.base_off + active_doc.base_len)
+            burl := resolve_url(st.url_buf, st.url_len, bhref)
+            if len(burl) > 0 {
+              bn := len(burl)
+              if bn > 511 { bn = 511 }
+              copy_bytes(CopyArgs{dst:st.base_buf, dst_off:0, src:burl, src_off:0, count:bn})
+              st.base_len = bn
+            }
+          }
+          eb := eff_base(st)
+          fetch_images(active_doc, eb, len(eb), 0)
           // Done loading: clear status so the Firefox-style
           // overlay disappears and the page gets the room.
           st = set_status(st, "")
         }
         Err(msg) => {
+          st.base_len = 0
           active_doc = parse_gist("<h1>Fetch Error</h1><p>Unable to load page. Check the address and try Go again.</p>")
           st = set_status(st, "Fetch failed - check address, press Go to retry")
         }
@@ -472,7 +446,8 @@ fn main() !io {
         if active_doc.node_count > 0 && st.scroll_idx >= active_doc.node_count {
           st.scroll_idx = active_doc.node_count - 1
         }
-        fetch_images(active_doc, st.url_buf, st.url_len, st.scroll_idx)
+        eb2 := eff_base(st)
+        fetch_images(active_doc, eb2, len(eb2), st.scroll_idx)
         st.needs_redraw = true
       } else if etype == 4 { // Click (x, y)
         hit_id := tu_hit_test(ev[1], ev[2])
@@ -500,7 +475,8 @@ fn main() !io {
           if idx >= 0 && idx < active_doc.node_count {
             node := active_doc.nodes[idx]
             href := sub(active_doc.text_pool, node.target_off, node.target_off + node.target_len)
-            if len(resolve_url(st.url_buf, st.url_len, href)) == 0 {
+            eb3 := eff_base(st)
+            if len(resolve_url(eb3, len(eb3), href)) == 0 {
               st = set_status(st, "That link is not a web address gist can follow")
               st.needs_redraw = true
             } else {
