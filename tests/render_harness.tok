@@ -384,6 +384,36 @@ fn main() !io {
   fails += check("resolve protocol-relative dots", slice_eq(resolve_url(page, len(page), "//cdn.example.com/x/../y.jpg"), "https://cdn.example.com/y.jpg"))
   base_url := resolve_url(page, len(page), "/static/")
   fails += check("resolve via base href", slice_eq(resolve_url(base_url, len(base_url), "img.jpg"), "https://example.com/static/img.jpg"))
+  // Meta-refresh redirect stubs: target captured, visible
+  // "Continue to ..." link added, variants normalised.
+  stub := "<html><head><meta http-equiv=\"refresh\" content=\"0; url=/next\"></head><body><p>Moved.</p></body></html>"
+  stub_doc := parse_gist(stub)
+  fails += check("refresh delay 0", stub_doc.refresh_delay == 0)
+  fails += check("refresh target /next", slice_eq(sub(stub_doc.text_pool, stub_doc.refresh_off, stub_doc.refresh_off + stub_doc.refresh_len), "/next"))
+  fails += check("refresh continue link node", doc_has_target(stub_doc, "/next"))
+  stub_src := emit_tui(stub_doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:640, status:"", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
+  fails += check("refresh continue label emitted", contains(stub_src, "Continue to /next"))
+  fails += check("refresh stub tu_compile", tu_compile(stub_src, "", 960, 640) == 0)
+  // Quoted URL, uppercase URL=, content before http-equiv,
+  // mixed-case http-equiv value, entity in target.
+  stub2 := "<meta content=\"5;URL='https://example.com/x?a=1&amp;b=2'\" http-equiv=\"Refresh\"><p>Wait</p>"
+  stub2_doc := parse_gist(stub2)
+  fails += check("refresh delay 5 quoted", stub2_doc.refresh_delay == 5)
+  fails += check("refresh quoted+entity target", slice_eq(sub(stub2_doc.text_pool, stub2_doc.refresh_off, stub2_doc.refresh_off + stub2_doc.refresh_len), "https://example.com/x?a=1&b=2"))
+  // Spaces everywhere.
+  stub3_doc := parse_gist("<meta http-equiv=\" refresh \" content=\" 0 ; url = /spaced \">")
+  fails += check("refresh spaced variant", stub3_doc.refresh_delay == 0 && doc_has_target(stub3_doc, "/spaced"))
+  // Reload-only refresh: delay kept, no target, no link node.
+  reload_doc := parse_gist("<meta http-equiv=\"refresh\" content=\"30\"><p>News</p>")
+  fails += check("refresh reload-only", reload_doc.refresh_delay == 30 && reload_doc.refresh_len == 0 && reload_doc.node_count == 1)
+  // Non-refresh metas and delay-less content are not refreshes.
+  plain_doc := parse_gist("<meta name=\"viewport\" content=\"width=device-width\"><meta charset=\"utf-8\"><p>Hi</p>")
+  fails += check("non-refresh meta ignored", plain_doc.refresh_delay == -1)
+  bad_doc := parse_gist("<meta http-equiv=\"refresh\" content=\"url=/nowhere\"><p>Hi</p>")
+  fails += check("refresh without delay ignored", bad_doc.refresh_delay == -1 && !doc_has_target(bad_doc, "/nowhere"))
+  // First refresh wins.
+  two_doc := parse_gist("<meta http-equiv=\"refresh\" content=\"0; url=/first\"><meta http-equiv=\"refresh\" content=\"0; url=/second\">")
+  fails += check("first refresh wins", doc_has_target(two_doc, "/first") && !doc_has_target(two_doc, "/second"))
   print("fails ")
   print(fails)
   print("\n")

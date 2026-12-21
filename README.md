@@ -59,6 +59,10 @@ rules, code blocks, basic tables, forms (inputs/buttons,
 including empty ones), images with captions, media posters.
 Entities are decoded; relative URLs resolve against the page
 or its `<base href>`, with `./`/`../`/query-only handling.
+Meta-refresh redirect stubs are followed when the delay is
+near-zero (chain-capped, stub replaced in history, not added
+to it); a longer delay stays as a visible "Continue to ..."
+link, and same-page auto-reload refreshes are ignored.
 
 Text-first sites (Hacker News, Wikipedia, example.com, articles)
 render well. JS bot-wall sites will show their challenge page —
@@ -100,10 +104,11 @@ python3 /path/to/tok-lang/tokc.py tests/render_harness.tok \
 The harness parses an article-like page (headings, lists, quote,
 table, images, video/audio), an HN-like table, and a robustness
 page (srcset/picture/lazy images, linked/icon links, quoted
-attributes, `<base href>`, empty form controls), emits the
+attributes, `<base href>`, empty form controls, meta-refresh
+stubs), emits the
 tok-ui scene, compiles it, and asserts formatting/media nodes,
 image scaling, alt fallback, click targets, URL resolution,
-and zero leaf overlaps. 65 checks.
+and zero leaf overlaps. 77 checks.
 
 ## Layout
 

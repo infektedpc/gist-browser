@@ -65,6 +65,10 @@ struct BrowserState {
   hover_idx: i64,
   visited: []i64,
   visited_count: i64,
+  // Consecutive meta-refresh hops followed automatically.
+  // Capped so a refresh loop cannot spin forever; any manual
+  // navigation resets it.
+  refresh_chain: i64,
 }
 
 struct CopyArgs { dst: []u8, dst_off: i64, src: []u8, src_off: i64, count: i64 }
@@ -133,6 +137,27 @@ fn apply_href(st: BrowserState, pool: []u8, href_off: i64, href_len: i64) -> Bro
   if n > 511 { n = 511 }
   copy_bytes(CopyArgs{dst:next.url_buf, dst_off:0, src:url, src_off:0, count:n})
   next.url_len = n
+  ret push_history(next)
+}
+
+// Like apply_href, but replaces the current history entry:
+// a redirect stub should not sit in the back button's way.
+fn apply_redirect(st: BrowserState, pool: []u8, href_off: i64, href_len: i64) -> BrowserState {
+  next := st
+  if href_len <= 0 { ret next }
+  href := sub(pool, href_off, href_off + href_len)
+  eb := eff_base(next)
+  url := resolve_url(eb, len(eb), href)
+  if len(url) == 0 { ret next }
+  n := len(url)
+  if n > 511 { n = 511 }
+  copy_bytes(CopyArgs{dst:next.url_buf, dst_off:0, src:url, src_off:0, count:n})
+  next.url_len = n
+  if next.hist_count > 0 {
+    copy_bytes(CopyArgs{dst:next.hist_pool, dst_off:next.hist_idx * 512, src:next.url_buf, src_off:0, count:n})
+    next.hist_lens[next.hist_idx] = n
+    ret next
+  }
   ret push_history(next)
 }
 
@@ -327,6 +352,7 @@ fn main() !io {
     hover_idx: -1,
     visited: alloc(i64, 128),
     visited_count: 0,
+    refresh_chain: 0,
   }
   st = set_status(st, "Loading...")
 
@@ -365,6 +391,9 @@ fn main() !io {
     img_disp_h: alloc(i64, 1),
     base_off: 0,
     base_len: 0,
+    refresh_off: 0,
+    refresh_len: 0,
+    refresh_delay: -1,
   }
 
   for st.running {
@@ -374,6 +403,7 @@ fn main() !io {
       st.scroll_idx = 0
 
       res := fetch_page(st.url_buf, st.url_len, sub(empty_post, 0, 0))
+      follow_refresh := false
       match res {
         Ok(html) => {
           active_doc = parse_gist(html)
@@ -391,11 +421,30 @@ fn main() !io {
               st.base_len = bn
             }
           }
-          eb := eff_base(st)
-          fetch_images(active_doc, eb, len(eb), 0)
-          // Done loading: clear status so the Firefox-style
-          // overlay disappears and the page gets the room.
-          st = set_status(st, "")
+          // Meta-refresh redirect stub: follow it now when
+          // the delay is near-zero (chain-capped, history
+          // entry replaced). A longer delay is left as the
+          // visible "Continue to ..." link the parser added;
+          // gist never navigates away unprompted mid-read,
+          // and a same-page reload refresh is ignored.
+          if active_doc.refresh_delay >= 0 && active_doc.refresh_delay <= 2
+            && active_doc.refresh_len > 0 && st.refresh_chain < 5 {
+            eb_r := eff_base(st)
+            rhref := sub(active_doc.text_pool, active_doc.refresh_off, active_doc.refresh_off + active_doc.refresh_len)
+            if len(resolve_url(eb_r, len(eb_r), rhref)) > 0 {
+              st = apply_redirect(st, active_doc.text_pool, active_doc.refresh_off, active_doc.refresh_len)
+              st.refresh_chain += 1
+              st = set_status(st, "Redirecting...")
+              follow_refresh = true
+            }
+          }
+          if !follow_refresh {
+            eb := eff_base(st)
+            fetch_images(active_doc, eb, len(eb), 0)
+            // Done loading: clear status so the Firefox-style
+            // overlay disappears and the page gets the room.
+            st = set_status(st, "")
+          }
         }
         Err(msg) => {
           st.base_len = 0
@@ -406,7 +455,9 @@ fn main() !io {
 
       // Watermark 2: Lock parsed GistDoc; frame resets reclaim .tui + tokui
       frame_mark = arena_mark()
-      st.needs_nav = false
+      // Redirect hop: paint the stub once with the
+      // "Redirecting..." overlay, then fetch the target.
+      st.needs_nav = follow_refresh
       st.loading_shown = false
       st.needs_redraw = true
     }
@@ -455,14 +506,17 @@ fn main() !io {
         eprint(" hit="); eprint(hit_id); eprint("\n")
         if str_eq(hit_id, "nav_back") {
           st = load_history(st, st.hist_idx - 1)
+          st.refresh_chain = 0
           st = set_status(st, "Loading...")
           st.needs_redraw = true
         } else if str_eq(hit_id, "nav_fwd") {
           st = load_history(st, st.hist_idx + 1)
+          st.refresh_chain = 0
           st = set_status(st, "Loading...")
           st.needs_redraw = true
         } else if str_eq(hit_id, "nav_go") || str_eq(hit_id, "nav_reload") {
           if str_eq(hit_id, "nav_go") { st = push_history(st) }
+          st.refresh_chain = 0
           st.needs_nav = true
           st.loading_shown = false
           st = set_status(st, "Loading...")
@@ -485,6 +539,7 @@ fn main() !io {
                 st.visited_count += 1
               }
               st = apply_href(st, active_doc.text_pool, node.target_off, node.target_len)
+              st.refresh_chain = 0
               st.needs_nav = true
               st.loading_shown = false
               st = set_status(st, "Loading link...")
@@ -513,6 +568,7 @@ fn main() !io {
       } else if etype == 6 { // Enter -> Navigate
         if st.url_len > 0 {
           st = push_history(st)
+          st.refresh_chain = 0
           st.needs_nav = true
           st.loading_shown = false
           st = set_status(st, "Loading...")

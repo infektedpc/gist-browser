@@ -46,4 +46,11 @@ struct GistDoc {
   // Relative links/images resolve against it when present.
   base_off: i64,
   base_len: i64,
+  // First <meta http-equiv="refresh"> (pool slice target).
+  // refresh_delay < 0 = none. Target len 0 = reload this page.
+  // A target also appears as a visible "Continue to ..." link
+  // node, so the redirect is never an invisible dead end.
+  refresh_off: i64,
+  refresh_len: i64,
+  refresh_delay: i64,
 }
