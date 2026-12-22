@@ -140,11 +140,29 @@ fn block_est_h(doc: GistDoc, idx: i64, text_w_px: i64) -> i64 {
       }
       ret text_lines(tlen, text_w_px, 12) * 20 + 16
     }
-    Input => { ret 52 }
+    Input => {
+      if node.level == 7 || node.level == 17 {
+        ret text_lines(tlen, text_w_px - 24, 12) * 18 + 40
+      }
+      if node.level == 2 || node.level == 3
+        || node.level == 102 || node.level == 103 {
+        ret text_lines(tlen + 4, text_w_px, 12) * 20 + 14
+      }
+      ret 52
+    }
     Button => { ret 52 }
     Code => { ret text_lines(tlen, text_w_px - 24, 12) * 20 + 36 }
     Paragraph => { ret text_lines(tlen, text_w_px, 12) * 20 + 12 }
-    Link => { ret text_lines(tlen + 2, text_w_px, 12) * 20 + 14 }
+    Link => {
+      // Linked heading keeps heading height (level 1..6).
+      if node.level == 1 || node.level == 2 {
+        ret text_lines(tlen, text_w_px, 18) * 30 + 22
+      }
+      if node.level >= 3 && node.level <= 6 {
+        ret text_lines(tlen, text_w_px, 12) * 20 + 16
+      }
+      ret text_lines(tlen + 2, text_w_px, 12) * 20 + 14
+    }
     ListItem => { ret text_lines(tlen, text_w_px - 40, 12) * 20 + 10 }
     Quote => { ret text_lines(tlen, text_w_px - 36, 12) * 20 + 20 }
     Rule => { ret 25 }
@@ -323,7 +341,13 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         p = emit_str(out, p, "\" dim align=start\n          }\n")
       }
       Link => {
-        p = emit_str(out, p, "          label \"")
+        // Level 1..6 = linked heading: heading widget (h1/h2)
+        // or bold label (h3..h6), still id=link_ clickable.
+        if node.level == 1 || node.level == 2 {
+          p = emit_str(out, p, "          heading \"")
+        } else {
+          p = emit_str(out, p, "          label \"")
+        }
         if tlen > 0 {
           p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
         } else {
@@ -331,7 +355,17 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         }
         p = emit_str(out, p, "\" id=link_")
         p = emit_int(out, p, idx)
-        if idx == view.hover_idx {
+        if node.level >= 1 && node.level <= 6 {
+          if idx == view.hover_idx {
+            p = emit_str(out, p, " bold align=start\n")
+          } else if is_visited(view.visited, link_hash(doc.text_pool, node.target_off, node.target_len)) {
+            p = emit_str(out, p, " dim align=start\n")
+          } else if node.level >= 3 {
+            p = emit_str(out, p, " bold primary align=start\n")
+          } else {
+            p = emit_str(out, p, " primary align=start\n")
+          }
+        } else if idx == view.hover_idx {
           p = emit_str(out, p, " bold align=start h=28\n")
         } else if is_visited(view.visited, link_hash(doc.text_pool, node.target_off, node.target_len)) {
           p = emit_str(out, p, " dim align=start h=28\n")
@@ -435,17 +469,84 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         p = emit_str(out, p, " primary align=start\n          }\n")
       }
       Input => {
-        p = emit_str(out, p, "          input \"")
-        if tlen > 0 {
-          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
-        } else if node.target_len > 0 {
-          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+        // Level subtype: 0 text, 1 password, 2/3 checkbox/
+        // radio (+100 checked), 4 submit-like, 5 file,
+        // 6 select, 7 textarea content, 17 textarea empty.
+        if node.level == 2 || node.level == 102
+          || node.level == 3 || node.level == 103 {
+          p = emit_str(out, p, "          label \"")
+          if node.level == 102 { p = emit_str(out, p, "[x] ") }
+          else if node.level == 2 { p = emit_str(out, p, "[ ] ") }
+          else if node.level == 103 { p = emit_str(out, p, "(*) ") }
+          else { p = emit_str(out, p, "( ) ") }
+          if tlen > 0 {
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          } else if node.target_len > 0 {
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+          } else {
+            p = emit_str(out, p, "option")
+          }
+          p = emit_str(out, p, "\" id=in_")
+          p = emit_int(out, p, idx)
+          p = emit_str(out, p, " align=start h=28\n")
+        } else if node.level == 4 || node.level == 5 {
+          p = emit_str(out, p, "          button \"")
+          if node.level == 5 { p = emit_str(out, p, "Choose file") }
+          if tlen > 0 {
+            if node.level == 5 { p = emit_str(out, p, ": ") }
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          } else if node.level == 4 {
+            p = emit_str(out, p, "Submit")
+          }
+          p = emit_str(out, p, "\" id=btn_")
+          p = emit_int(out, p, idx)
+          p = emit_str(out, p, " primary h=36\n")
+        } else if node.level == 7 || node.level == 17 {
+          p = emit_str(out, p, "          card pad=2 {\n            label \"")
+          if tlen > 0 {
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:true})
+          } else if node.target_len > 0 {
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+          } else {
+            p = emit_str(out, p, "text")
+          }
+          p = emit_str(out, p, "\" id=in_")
+          p = emit_int(out, p, idx)
+          if node.level == 17 {
+            p = emit_str(out, p, " dim align=start\n          }\n")
+          } else {
+            p = emit_str(out, p, " align=start\n          }\n")
+          }
         } else {
-          p = emit_str(out, p, "text")
+          p = emit_str(out, p, "          input \"")
+          if node.level == 6 {
+            // Select: "label/name: chosen (N options) v"
+            if node.aux_len > 0 {
+              p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.aux_off, count:node.aux_len, preserve_nl:false})
+              p = emit_str(out, p, ": ")
+            } else if node.target_len > 0 {
+              p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+              p = emit_str(out, p, ": ")
+            }
+            if tlen > 0 {
+              p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+            } else {
+              p = emit_str(out, p, "select")
+            }
+            p = emit_str(out, p, " (")
+            p = emit_int(out, p, node.img_w)
+            p = emit_str(out, p, " options) v")
+          } else if tlen > 0 {
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          } else if node.target_len > 0 {
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+          } else {
+            p = emit_str(out, p, "text")
+          }
+          p = emit_str(out, p, "\" id=in_")
+          p = emit_int(out, p, idx)
+          p = emit_str(out, p, " h=36\n")
         }
-        p = emit_str(out, p, "\" id=in_")
-        p = emit_int(out, p, idx)
-        p = emit_str(out, p, " h=36\n")
       }
       Button => {
         p = emit_str(out, p, "          button \"")

@@ -52,6 +52,42 @@ fn doc_has_target(doc: GistDoc, expected: []u8) -> bool {
   ret false
 }
 
+// Any node whose text contains the needle?
+fn doc_text_contains(doc: GistDoc, needle: []u8) -> bool {
+  for idx in 0..doc.node_count {
+    node := doc.nodes[idx]
+    if contains(sub(doc.text_pool, node.text_off, node.text_off + node.text_len), needle) {
+      ret true
+    }
+  }
+  ret false
+}
+
+fn count_kind_level(doc: GistDoc, want_link: bool, level: i64) -> i64 {
+  cnt := 0
+  for idx in 0..doc.node_count {
+    node := doc.nodes[idx]
+    match node.kind {
+      Link => { if want_link && node.level == level { cnt += 1 } }
+      Input => { if !want_link && node.level == level { cnt += 1 } }
+      Heading => {} Paragraph => {} Code => {} Button => {}
+      ListItem => {} Quote => {} Rule => {} TableRow => {}
+      Image => {} Media => {}
+    }
+  }
+  ret cnt
+}
+
+fn put_str(buf: []u8, pos: i64, s: []u8) -> i64 {
+  for i in 0..len(s) { buf[pos + i] = s[i] }
+  ret pos + len(s)
+}
+
+fn put_b(buf: []u8, pos: i64, b: i64) -> i64 {
+  buf[pos] = u8(b)
+  ret pos + 1
+}
+
 fn main() !io {
   fails := 0
   html := "<html><head><title>RedHat&#x27;s Big Story</title></head><body><h1>Main Heading</h1><h2>Section Two</h2><h3>Sub Point</h3><p>Intro paragraph with <strong>strong words</strong> and a <a href=\"/story/1\">relative link</a> inside it.</p><ul><li>First bullet</li><li>Second bullet</li></ul><ol><li>Step one</li><li>Step two</li></ol><blockquote><p>Quoted wisdom here.</p></blockquote><hr><pre>code line one\ncode line two</pre><table><tr><th>Name</th><th>Value</th></tr><tr><td>alpha</td><td>42</td></tr></table><img src=\"pic.png\" alt=\"A red picture\" width=\"800\" height=\"400\"><img src=\"missing.png\" alt=\"Gone picture\"><video poster=\"poster.jpg\" title=\"Demo clip\"><source src=\"clip.mp4\"></video><audio src=\"song.mp3\" title=\"Theme song\"></audio><p>Closing paragraph.</p></body></html>"
@@ -414,6 +450,329 @@ fn main() !io {
   // First refresh wins.
   two_doc := parse_gist("<meta http-equiv=\"refresh\" content=\"0; url=/first\"><meta http-equiv=\"refresh\" content=\"0; url=/second\">")
   fails += check("first refresh wins", doc_has_target(two_doc, "/first") && !doc_has_target(two_doc, "/second"))
+  // Forms stage: hidden inputs vanish, password value never
+  // shows, checkbox/radio/submit/file/select/textarea render.
+  form_mark := arena_mark()
+  form_html := "<form><input type=\"hidden\" name=\"tok\" value=\"tok123\"><input type=\"HIDDEN\" name=\"tok2\" value=\"tok456\"><input type=\"text\" name=\"ghost\" hidden><input type=\"text\" name=\"styled\" style=\"display: none\"><input type=\"text\" name=\"styled2\" style=\"visibility:hidden\"><input type=\"password\" name=\"pw\" value=\"s3cret\"><input type=\"checkbox\" name=\"agree\" checked aria-label=\"Agree\"><input type=\"radio\" name=\"choice\" value=\"yes\"><input type=\"submit\"><input type=\"file\" name=\"upload\"><select name=\"city\" aria-label=\"City\"><option>Paris</option><option selected>Lyon</option><option>Nice</option></select><select name=\"tags\" multiple><option selected>alpha</option><option selected>beta</option><option>gamma</option></select><select name=\"none\"></select><textarea name=\"msg\" placeholder=\"Write here\">Hello <b>world</b>\nsecond line</textarea><textarea name=\"empty\" placeholder=\"Empty box\"></textarea><datalist><option>dataleak</option></datalist><template><p>templated</p></template></form>"
+  form_doc := parse_gist(form_html)
+  form_inputs := 0
+  for idx in 0..form_doc.node_count {
+    node := form_doc.nodes[idx]
+    match node.kind {
+      Input => { form_inputs += 1 }
+      Heading => {} Paragraph => {} Code => {} Link => {} Button => {}
+      ListItem => {} Quote => {} Rule => {} TableRow => {}
+      Image => {} Media => {}
+    }
+  }
+  fails += check("hidden inputs dropped, 10 fields kept", form_inputs == 10)
+  form_src := emit_tui(form_doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200, status:"", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
+  fails += check("hidden values not rendered", !contains(form_src, "tok123") && !contains(form_src, "input \"ghost\"") && !contains(form_src, "styled"))
+  fails += check("password stars, value never shown", contains(form_src, "********") && !contains(form_src, "s3cret"))
+  fails += check("checkbox checked label", contains(form_src, "[x] Agree"))
+  fails += check("radio label", contains(form_src, "( ) yes"))
+  fails += check("submit default button", contains(form_src, "button \"Submit\""))
+  fails += check("file chooser button", contains(form_src, "Choose file: upload"))
+  fails += check("select chosen option + count", contains(form_src, "City: Lyon (3 options) v"))
+  fails += check("select multiple joins selected", contains(form_src, "tags: alpha, beta (3 options) v"))
+  fails += check("select empty still a field", contains(form_src, "none: select (0 options) v"))
+  fails += check("textarea literal content kept", contains(form_src, "Hello <b>world</b>") && contains(form_src, "second line"))
+  fails += check("textarea placeholder shown", contains(form_src, "Empty box"))
+  fails += check("datalist+template dropped", !contains(form_src, "dataleak") && !contains(form_src, "templated"))
+  fails += check("forms tu_compile", tu_compile(form_src, "", 960, 1200) == 0)
+  tu_paint()
+  fp := alloc(u8, 960 * 1200 * 3 + 64)
+  fhdr := "P6\n960 1200\n255\n"
+  for i in 0..len(fhdr) { fp[i] = fhdr[i] }
+  fpp := len(fhdr)
+  fy := 0
+  for fy < 1200 {
+    frows := tu_rgba_rows(fy, 1200 - fy)
+    fnr := len(frows) / (960 * 4)
+    for i in 0..960 * fnr {
+      fp[fpp] = frows[i * 4]
+      fp[fpp + 1] = frows[i * 4 + 1]
+      fp[fpp + 2] = frows[i * 4 + 2]
+      fpp += 3
+    }
+    fy += fnr
+  }
+  writefile("/tmp/gist_forms.ppm", sub(fp, 0, fpp))
+  // Unclosed select/textarea at EOF still render.
+  eof_doc := parse_gist("<select name=\"s\"><option>One<option selected>Two")
+  fails += check("unclosed select at eof", doc_text_contains(eof_doc, "Two") && count_kind_level(eof_doc, false, 6) == 1)
+  eof2_doc := parse_gist("<textarea name=\"t\">draft text")
+  fails += check("unclosed textarea at eof", doc_text_contains(eof2_doc, "draft text"))
+  // Option value fallback + entities in option text.
+  opt_doc := parse_gist("<select name=\"o\"><option value=\"v1\"></option><option>Fish &amp; Chips</option></select>")
+  fails += check("option value fallback is first", doc_text_contains(opt_doc, "v1"))
+  // Words inside quoted values are not attributes.
+  qa_doc := parse_gist("<a title=\" href=/wrong\" href=\"/right\">right</a><input type=\"text\" title=\"hidden checked\" name=\"shown\"><input type=\"checkbox\" title=\"checked\" name=\"box\">")
+  fails += check("quoted attr does not shadow href", doc_has_target(qa_doc, "/right") && !doc_has_target(qa_doc, "/wrong"))
+  fails += check("title hidden is not hidden attr", count_kind_level(qa_doc, false, 0) == 1 && count_kind_level(qa_doc, false, 2) == 1)
+  arena_reset(form_mark)
+
+  // Linked headings keep heading size, stay clickable, both
+  // nesting orders; strong inside heading/list must not
+  // renumber the level.
+  head_mark := arena_mark()
+  head_html := "<h1><a href=\"/a\">Big Linked</a></h1><h2>Pre <a href=\"/b\">Mid Link</a> post</h2><a href=\"/c\"><h3>Wrapped Head</h3></a><h2><strong>Strong Head</strong></h2><p>para <a href=\"/d\">plain link</a></p><ol><li><strong>one</strong></li><li>two</li></ol>"
+  head_doc := parse_gist(head_html)
+  fails += check("link levels h1/h2/h3/plain", count_kind_level(head_doc, true, 1) == 1
+    && count_kind_level(head_doc, true, 2) == 1
+    && count_kind_level(head_doc, true, 3) == 1
+    && count_kind_level(head_doc, true, 0) == 1)
+  head_src := emit_tui(head_doc, url, len(url), EmitView{scroll_idx:0, win_w:960, win_h:1200, status:"", hover_idx:-1, visited:sub(alloc(i64,1),0,0)})
+  fails += check("h1 link is heading widget", contains(head_src, "heading \"Big Linked\" id=link_"))
+  fails += check("h2 link is heading widget", contains(head_src, "heading \"Mid Link\" id=link_"))
+  fails += check("h3 wrapped link bold label", contains(head_src, "label \"Wrapped Head\" id=link_") && contains(head_src, "bold primary"))
+  fails += check("strong does not demote h2", contains(head_src, "heading \"Strong Head\"") && !contains(head_src, "label \"Strong Head\""))
+  fails += check("strong does not renumber list", contains(head_src, "label \"1.\"") && contains(head_src, "label \"2.\""))
+  fails += check("heading suffix stays heading", contains(head_src, "heading \"post\"") || contains(head_src, "heading \"Pre\""))
+  fails += check("headings tu_compile", tu_compile(head_src, "", 960, 1200) == 0)
+  tu_paint()
+  head_link_hits := 0
+  head_link_total := 0
+  for a in 0..g_nnodes {
+    if n_kind[a] == 27 && n_dlen[a] > 5 && g_pool[n_doff[a]] == 108 {
+      head_link_total += 1
+      if contains(tu_hit_test(n_x[a] + 20, n_y[a] + n_rh[a] / 2), "link_") {
+        head_link_hits += 1
+      }
+    }
+  }
+  fails += check("heading links clickable", head_link_total == 2 && head_link_hits == 2)
+  blue_text_ops := 0
+  for i in 0..g_nops {
+    if o_kind[i] == 1 && o_col[i] == 0x6CB2FF { blue_text_ops += 1 }
+  }
+  fails += check("linked headings paint link blue", blue_text_ops >= 3)
+  hp := alloc(u8, 960 * 1200 * 3 + 64)
+  hhdr := "P6\n960 1200\n255\n"
+  for i in 0..len(hhdr) { hp[i] = hhdr[i] }
+  hpp := len(hhdr)
+  hy := 0
+  for hy < 1200 {
+    hrows := tu_rgba_rows(hy, 1200 - hy)
+    hnr := len(hrows) / (960 * 4)
+    for i in 0..960 * hnr {
+      hp[hpp] = hrows[i * 4]
+      hp[hpp + 1] = hrows[i * 4 + 1]
+      hp[hpp + 2] = hrows[i * 4 + 2]
+      hpp += 3
+    }
+    hy += hnr
+  }
+  writefile("/tmp/gist_headings.ppm", sub(hp, 0, hpp))
+  arena_reset(head_mark)
+
+  // Charset stage: non-UTF-8 pages transcode to readable
+  // ASCII; URL attributes percent-encode instead.
+  cs := alloc(u8, 2048)
+  cs_mark := arena_mark()
+  // iso-8859-1 declared: e-acute, windows quotes, euro byte.
+  cp1 := put_str(cs, 0, "<meta charset=iso-8859-1><p>caf")
+  cp1 = put_b(cs, cp1, 233)
+  cp1 = put_str(cs, cp1, " ")
+  cp1 = put_b(cs, cp1, 147)
+  cp1 = put_str(cs, cp1, "quoted")
+  cp1 = put_b(cs, cp1, 148)
+  cp1 = put_str(cs, cp1, " ")
+  cp1 = put_b(cs, cp1, 128)
+  cp1 = put_str(cs, cp1, "</p><a href=\"/caf")
+  cp1 = put_b(cs, cp1, 233)
+  cp1 = put_str(cs, cp1, "\">link</a>")
+  cs1_doc := parse_gist(sub(cs, 0, cp1))
+  fails += check("latin1 text transcoded", doc_text_contains(cs1_doc, "cafe \"quoted\" E"))
+  fails += check("latin1 href percent-encoded", doc_has_target(cs1_doc, "/caf%E9"))
+  arena_reset(cs_mark)
+  // No meta, invalid UTF-8: sniff windows-1252.
+  arena_reset(cs_mark)
+  cp2 := put_str(cs, 0, "<p>")
+  cp2 = put_b(cs, cp2, 147)
+  cp2 = put_str(cs, cp2, "hi")
+  cp2 = put_b(cs, cp2, 148)
+  cp2 = put_str(cs, cp2, " caf")
+  cp2 = put_b(cs, cp2, 233)
+  cp2 = put_str(cs, cp2, "</p>")
+  cs2_doc := parse_gist(sub(cs, 0, cp2))
+  fails += check("sniff windows-1252", doc_text_contains(cs2_doc, "\"hi\" cafe"))
+  arena_reset(cs_mark)
+  // UTF-8 declared + sniffed: accents, em dash, sharp s.
+  cp3 := put_str(cs, 0, "<meta charset=\"utf-8\"><p>caf")
+  cp3 = put_b(cs, cp3, 195)
+  cp3 = put_b(cs, cp3, 169)
+  cp3 = put_str(cs, cp3, " ")
+  cp3 = put_b(cs, cp3, 226)
+  cp3 = put_b(cs, cp3, 128)
+  cp3 = put_b(cs, cp3, 148)
+  cp3 = put_str(cs, cp3, " ")
+  cp3 = put_b(cs, cp3, 195)
+  cp3 = put_b(cs, cp3, 159)
+  cp3 = put_str(cs, cp3, "</p><a href = \"/caf")
+  cp3 = put_b(cs, cp3, 195)
+  cp3 = put_b(cs, cp3, 169)
+  cp3 = put_str(cs, cp3, "\">link</a>")
+  cs3_doc := parse_gist(sub(cs, 0, cp3))
+  fails += check("utf8 text transcoded", doc_text_contains(cs3_doc, "cafe - ss"))
+  fails += check("utf8 href percent-encoded", doc_has_target(cs3_doc, "/caf%C3%A9"))
+  arena_reset(cs_mark)
+  cp4 := put_str(cs, 0, "<p>caf")
+  cp4 = put_b(cs, cp4, 195)
+  cp4 = put_b(cs, cp4, 169)
+  cp4 = put_str(cs, cp4, "</p>")
+  fails += check("sniff utf8", doc_text_contains(parse_gist(sub(cs, 0, cp4)), "cafe"))
+  arena_reset(cs_mark)
+  // charset= in prose is not a meta declaration.
+  cp5 := put_str(cs, 0, "<p>charset=iso-8859-1 caf")
+  cp5 = put_b(cs, cp5, 195)
+  cp5 = put_b(cs, cp5, 169)
+  cp5 = put_str(cs, cp5, "</p>")
+  cs5_doc := parse_gist(sub(cs, 0, cp5))
+  fails += check("prose charset ignored", doc_text_contains(cs5_doc, "cafe") && !doc_text_contains(cs5_doc, "cafA"))
+  arena_reset(cs_mark)
+  // http-equiv content-type declaration.
+  cp6 := put_str(cs, 0, "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1252\"><p>")
+  cp6 = put_b(cs, cp6, 147)
+  cp6 = put_str(cs, cp6, "hi")
+  cp6 = put_b(cs, cp6, 148)
+  cp6 = put_str(cs, cp6, "</p>")
+  fails += check("http-equiv charset", doc_text_contains(parse_gist(sub(cs, 0, cp6)), "\"hi\""))
+  arena_reset(cs_mark)
+  // UTF-16LE with BOM, incl. percent-encoded href.
+  cp7 := put_b(cs, 0, 255)
+  cp7 = put_b(cs, cp7, 254)
+  u16 := "<p>caf"
+  for k in 0..len(u16) {
+    cp7 = put_b(cs, cp7, i64(u16[k]))
+    cp7 = put_b(cs, cp7, 0)
+  }
+  cp7 = put_b(cs, cp7, 233)
+  cp7 = put_b(cs, cp7, 0)
+  u16b := "</p><a href=\"/caf"
+  for k in 0..len(u16b) {
+    cp7 = put_b(cs, cp7, i64(u16b[k]))
+    cp7 = put_b(cs, cp7, 0)
+  }
+  cp7 = put_b(cs, cp7, 233)
+  cp7 = put_b(cs, cp7, 0)
+  u16c := "\">link</a>"
+  for k in 0..len(u16c) {
+    cp7 = put_b(cs, cp7, i64(u16c[k]))
+    cp7 = put_b(cs, cp7, 0)
+  }
+  cs7_doc := parse_gist(sub(cs, 0, cp7))
+  fails += check("utf16le bom text", doc_text_contains(cs7_doc, "cafe"))
+  fails += check("utf16le href utf8 percent", doc_has_target(cs7_doc, "/caf%C3%A9"))
+  arena_reset(cs_mark)
+  // UTF-16BE with BOM.
+  cp8 := put_b(cs, 0, 254)
+  cp8 = put_b(cs, cp8, 255)
+  u16d := "<h1>Title</h1>"
+  for k in 0..len(u16d) {
+    cp8 = put_b(cs, cp8, 0)
+    cp8 = put_b(cs, cp8, i64(u16d[k]))
+  }
+  fails += check("utf16be bom heading", doc_text_contains(parse_gist(sub(cs, 0, cp8)), "Title"))
+  arena_reset(cs_mark)
+  // Shift_JIS / EUC-JP / GB2312: CJK becomes ?, ASCII kept,
+  // href bytes percent-encoded in document charset.
+  cp9 := put_str(cs, 0, "<meta charset=shift_jis><p>abc ")
+  cp9 = put_b(cs, cp9, 130)
+  cp9 = put_b(cs, cp9, 160)
+  cp9 = put_str(cs, cp9, " def</p><a href=\"/x")
+  cp9 = put_b(cs, cp9, 130)
+  cp9 = put_b(cs, cp9, 160)
+  cp9 = put_str(cs, cp9, "\">link</a>")
+  cs9_doc := parse_gist(sub(cs, 0, cp9))
+  fails += check("shift_jis cjk placeholder", doc_text_contains(cs9_doc, "abc ? def"))
+  fails += check("shift_jis href percent", doc_has_target(cs9_doc, "/x%82%A0"))
+  arena_reset(cs_mark)
+  cp10 := put_str(cs, 0, "<meta charset=euc-jp><p>abc ")
+  cp10 = put_b(cs, cp10, 164)
+  cp10 = put_b(cs, cp10, 162)
+  cp10 = put_str(cs, cp10, " def</p>")
+  fails += check("euc-jp cjk placeholder", doc_text_contains(parse_gist(sub(cs, 0, cp10)), "abc ? def"))
+  arena_reset(cs_mark)
+  cp11 := put_str(cs, 0, "<meta charset=gb2312><p>abc ")
+  cp11 = put_b(cs, cp11, 214)
+  cp11 = put_b(cs, cp11, 208)
+  cp11 = put_str(cs, cp11, " def</p>")
+  fails += check("gb2312 cjk placeholder", doc_text_contains(parse_gist(sub(cs, 0, cp11)), "abc ? def"))
+  arena_reset(cs_mark)
+  // ISO-2022-JP escape-shifted kanji.
+  cp12 := put_str(cs, 0, "<meta charset=iso-2022-jp><p>abc ")
+  cp12 = put_b(cs, cp12, 27)
+  cp12 = put_str(cs, cp12, "$B$\"")
+  cp12 = put_b(cs, cp12, 27)
+  cp12 = put_str(cs, cp12, "(B def</p>")
+  fails += check("iso-2022-jp kanji placeholder", doc_text_contains(parse_gist(sub(cs, 0, cp12)), "abc ? def"))
+  arena_reset(cs_mark)
+  // windows-1251 Cyrillic transliterates.
+  cp13 := put_str(cs, 0, "<meta charset=windows-1251><p>")
+  cp13 = put_b(cs, cp13, 207)
+  cp13 = put_b(cs, cp13, 240)
+  cp13 = put_b(cs, cp13, 232)
+  cp13 = put_b(cs, cp13, 226)
+  cp13 = put_b(cs, cp13, 229)
+  cp13 = put_b(cs, cp13, 242)
+  cp13 = put_str(cs, cp13, "</p>")
+  fails += check("cp1251 transliterated", doc_text_contains(parse_gist(sub(cs, 0, cp13)), "Privet"))
+  arena_reset(cs_mark)
+  // ISO-8859-7 Greek transliterates (Alpha lambda phi alpha).
+  cp14 := put_str(cs, 0, "<meta charset=iso-8859-7><p>")
+  cp14 = put_b(cs, cp14, 193)
+  cp14 = put_b(cs, cp14, 235)
+  cp14 = put_b(cs, cp14, 246)
+  cp14 = put_b(cs, cp14, 225)
+  cp14 = put_str(cs, cp14, "</p>")
+  fails += check("greek transliterated", doc_text_contains(parse_gist(sub(cs, 0, cp14)), "Alpha"))
+  arena_reset(cs_mark)
+  // ISO-8859-15 euro + OE ligature differ from latin1.
+  cp15 := put_str(cs, 0, "<meta charset=iso-8859-15><p>")
+  cp15 = put_b(cs, cp15, 164)
+  cp15 = put_str(cs, cp15, " ")
+  cp15 = put_b(cs, cp15, 188)
+  cp15 = put_str(cs, cp15, "uvre</p>")
+  fails += check("iso-8859-15 euro+oe", doc_text_contains(parse_gist(sub(cs, 0, cp15)), "E OEuvre"))
+  arena_reset(cs_mark)
+  // UTF-8 CJK placeholder, emoji dropped, numeric entities
+  // share the same approximation table.
+  cp16 := put_str(cs, 0, "<p>a")
+  cp16 = put_b(cs, cp16, 240)
+  cp16 = put_b(cs, cp16, 159)
+  cp16 = put_b(cs, cp16, 152)
+  cp16 = put_b(cs, cp16, 128)
+  cp16 = put_str(cs, cp16, "b ")
+  cp16 = put_b(cs, cp16, 228)
+  cp16 = put_b(cs, cp16, 184)
+  cp16 = put_b(cs, cp16, 173)
+  cp16 = put_b(cs, cp16, 230)
+  cp16 = put_b(cs, cp16, 150)
+  cp16 = put_b(cs, cp16, 135)
+  cp16 = put_str(cs, cp16, "</p>")
+  fails += check("utf8 emoji dropped cjk ?", doc_text_contains(parse_gist(sub(cs, 0, cp16)), "ab ??"))
+  arena_reset(cs_mark)
+  fails += check("numeric entity cyrillic", doc_text_contains(parse_gist("<p>&#1055;&#233;</p>"), "Pe"))
+  arena_reset(cs_mark)
+  // Alt text (display attr) transcodes, src percent-encodes.
+  cp17 := put_str(cs, 0, "<img src=\"/caf")
+  cp17 = put_b(cs, cp17, 195)
+  cp17 = put_b(cs, cp17, 169)
+  cp17 = put_str(cs, cp17, ".png\" alt=\"caf")
+  cp17 = put_b(cs, cp17, 195)
+  cp17 = put_b(cs, cp17, 169)
+  cp17 = put_str(cs, cp17, "\">")
+  cs17_doc := parse_gist(sub(cs, 0, cp17))
+  fails += check("img alt transcoded src percent", doc_text_contains(cs17_doc, "cafe") && doc_has_target(cs17_doc, "/caf%C3%A9.png"))
+  arena_reset(cs_mark)
+  cp18 := put_str(cs, 0, "<a href=/caf")
+  cp18 = put_b(cs, cp18, 195)
+  cp18 = put_b(cs, cp18, 169)
+  cp18 = put_str(cs, cp18, ">link</a>")
+  fails += check("unquoted utf8 href percent", doc_has_target(parse_gist(sub(cs, 0, cp18)), "/caf%C3%A9"))
+  arena_reset(cs_mark)
+
   print("fails ")
   print(fails)
   print("\n")

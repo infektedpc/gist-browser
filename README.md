@@ -56,8 +56,20 @@ fetch/decode failure; `srcset`/`<picture>`/lazy-load
 candidate at least 640px wide, and a decodable format wins
 over WebP/AVIF/SVG), bullet and numbered lists, blockquotes,
 rules, code blocks, basic tables, forms (inputs/buttons,
-including empty ones), images with captions, media posters.
-Entities are decoded; relative URLs resolve against the page
+including empty ones; hidden fields are not rendered, a
+password's value is never shown, checkbox/radio/submit/file
+get their own shapes, `<select>` shows its chosen option +
+option count, `<textarea>` shows its literal content or
+placeholder), images with captions, media posters. A linked
+heading keeps its heading size and stays clickable, in
+either nesting order.
+Entities are decoded; non-UTF-8 pages are transcoded to
+readable ASCII (BOM / `<meta charset>` / sniffing;
+windows-1252, UTF-16, Shift_JIS/EUC-JP/GB/Big5/EUC-KR,
+ISO-2022-JP, windows-1251 and ISO-8859-7 transliterated,
+CJK as `?` since the font is ASCII), with non-ASCII in URL
+attributes percent-encoded so links still resolve. Relative
+URLs resolve against the page
 or its `<base href>`, with `./`/`../`/query-only handling.
 Meta-refresh redirect stubs are followed when the delay is
 near-zero (chain-capped, stub replaced in history, not added
@@ -105,17 +117,19 @@ The harness parses an article-like page (headings, lists, quote,
 table, images, video/audio), an HN-like table, and a robustness
 page (srcset/picture/lazy images, linked/icon links, quoted
 attributes, `<base href>`, empty form controls, meta-refresh
-stubs), emits the
+stubs), a forms page (hidden/password/checkbox/radio/
+submit/file/select/textarea), a linked-headings page, and
+raw-byte charset fixtures, emits the
 tok-ui scene, compiles it, and asserts formatting/media nodes,
 image scaling, alt fallback, click targets, URL resolution,
-and zero leaf overlaps. 77 checks.
+and zero leaf overlaps. 129 checks.
 
 ## Layout
 
 - `main.tok` — browser state, event loop, history, URL resolution,
   budgeted image fetch, tokui wrappers
-- `gist_parse.tok` — HTML → essence blocks (entities decoded,
-  script/style/nav/svg dropped)
+- `gist_parse.tok` — HTML → essence blocks (charset
+  transcoding, entities decoded, script/style/nav/svg dropped)
 - `gist_transpile.tok` — blocks → tok-ui scene (reader typography,
   fit-to-window, no overlap)
 - `gist_types.tok` — node/doc types
@@ -124,7 +138,8 @@ and zero leaf overlaps. 77 checks.
 - `image_shim.c` — image decode/scale to PAM via vendored
   `third_party/stb_image.h` (public domain / MIT, license in file)
 - `tokui.tok`, `font.tok` — vendored tok-ui + Tok Mono (local
-  tweaks: blue link / soft-violet strong labels, near-black
+  tweaks: blue link / soft-violet strong labels and headings,
+  near-black
   dark-reader palette, close control as a hollow red ring,
   `translucent` card flag painting fill+border at ~70% alpha)
 

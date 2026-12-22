@@ -2098,7 +2098,10 @@ fn emit_node(node:i64) {
     lines := compute_lines(node, avail)
     ty := text_y(node, 3)
     if lines > 1 { ty = y }
-    emit_text(node, x, ty, avail, C_TEXT, -1)
+    // gist-browser vendored tweak: heading honours the same
+    // primary/bold/dim colours as labels, so a linked
+    // heading paints link-blue and an h2 can be dim.
+    emit_text(node, x, ty, avail, label_col(node), -1)
   } else if k == K_BADGE {
     bg := C_ACCENT
     fg := C_WHITE

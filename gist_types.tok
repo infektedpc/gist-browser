@@ -20,13 +20,17 @@ struct GistNode {
   target_off: i64,   // href for Link/Media, src for Image, field name for Input, form action for Button
   target_len: i64,
   form_id: i64,
-  // Heading: 0=title, 1..6 = h1..h6. Paragraph/TableRow: style flags
-  // (1=strong/header, 2=em). ListItem: depth*1000 + number (0=bullet).
-  // Media: 1=video, 2=audio.
+  // Heading: 0=title, 1..6 = h1..h6. Link: 0=plain, 1..6 =
+  // linked heading of that level. Paragraph/TableRow: style
+  // flags (1=strong/header, 2=em). ListItem: depth*1000 +
+  // number (0=bullet). Media: 1=video, 2=audio. Input subtype:
+  // 0 text, 1 password, 2 checkbox, 3 radio (+100 = checked),
+  // 4 submit-like, 5 file, 6 select, 7 textarea with content,
+  // 17 textarea showing placeholder. Hidden inputs get no node.
   level: i64,
-  aux_off: i64,      // poster URL for Media
+  aux_off: i64,      // poster URL for Media, label for Input
   aux_len: i64,
-  img_w: i64,        // declared width attr for Image, 0 = unknown
+  img_w: i64,        // declared width for Image; option count for select
   img_h: i64,        // declared height attr for Image, 0 = unknown
 }
 

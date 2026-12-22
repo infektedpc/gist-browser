@@ -71,27 +71,9 @@ fn entity_at(html: []u8, i: i64) -> i64 {
     }
     if digits == 0 || j >= len(html) || html[j] != 59 { ret -1 }
     consumed := j - i + 1
-    if val >= 32 && val < 127 { ret consumed * 256 + val }
-    if val == 160 { ret consumed * 256 + 32 }
-    if val == 8216 || val == 8217 || val == 8242 { ret consumed * 256 + 39 }
-    if val == 8220 || val == 8221 || val == 8243 { ret consumed * 256 + 34 }
-    if val == 8211 || val == 8212 || val == 8722 { ret consumed * 256 + 45 }
-    if val == 8230 { ret consumed * 256 + 46 }
-    if val == 8226 || val == 183 { ret consumed * 256 + 46 }
-    if val == 169 { ret consumed * 256 + 99 }
-    if val == 174 { ret consumed * 256 + 82 }
-    if val == 8482 { ret consumed * 256 + 84 }
-    if val == 171 { ret consumed * 256 + 60 }
-    if val == 187 { ret consumed * 256 + 62 }
-    if val == 176 { ret consumed * 256 + 111 }
-    if val == 215 { ret consumed * 256 + 120 }
-    if val == 247 { ret consumed * 256 + 47 }
-    if val == 8364 { ret consumed * 256 + 69 }
-    if val == 163 { ret consumed * 256 + 76 }
-    if val == 165 { ret consumed * 256 + 89 }
-    if val == 8594 { ret consumed * 256 + 62 }
-    if val == 8592 { ret consumed * 256 + 60 }
-    ret consumed * 256 + 32
+    b := cp_ascii(val)
+    if b == 0 { b = 32 }
+    ret consumed * 256 + b
   }
   // Named entities (common set)
   if match_literal(html, i + 1, "amp;") { ret 5 * 256 + 38 }
@@ -137,6 +119,64 @@ fn entity_at(html: []u8, i: i64) -> i64 {
   ret -1
 }
 
+// <select> accumulation state. Option text lives in the pool
+// (first/chosen are slices of it); p_off is the pool cursor,
+// advanced when a multiple-select joins chosen options.
+struct SelState {
+  active: bool,
+  name_off: i64, name_len: i64,
+  label_off: i64, label_len: i64,
+  first_off: i64, first_len: i64,
+  chosen_off: i64, chosen_len: i64,
+  count: i64,
+  multiple: bool,
+  opt_open: bool,
+  opt_start: i64,
+  opt_value_off: i64, opt_value_len: i64,
+  opt_selected: bool,
+  p_off: i64,
+}
+
+// Finish the open <option> (if any): trim its text, fall back
+// to its value=, record first/chosen. Selected wins; in a
+// multiple select every selected option joins the display.
+fn sel_finish_option(sel: SelState, pool: []u8) -> SelState {
+  next := sel
+  if !next.opt_open { ret next }
+  next.opt_open = false
+  lo := next.opt_start
+  hi := next.p_off
+  for lo < hi && pool[lo] == 32 { lo += 1 }
+  for hi > lo && pool[hi - 1] == 32 { hi -= 1 }
+  if hi == lo && next.opt_value_len > 0 {
+    lo = next.opt_value_off
+    hi = lo + next.opt_value_len
+  }
+  next.count += 1
+  if next.first_len == 0 && hi > lo {
+    next.first_off = lo
+    next.first_len = hi - lo
+  }
+  if next.opt_selected && hi > lo {
+    if next.multiple && next.chosen_len > 0 {
+      join_off := next.p_off
+      for k in 0..next.chosen_len { pool[next.p_off] = pool[next.chosen_off + k]; next.p_off += 1 }
+      pool[next.p_off] = 44
+      pool[next.p_off + 1] = 32
+      next.p_off += 2
+      for k in lo..hi { pool[next.p_off] = pool[k]; next.p_off += 1 }
+      next.chosen_off = join_off
+      next.chosen_len = next.p_off - join_off
+    } else {
+      next.chosen_off = lo
+      next.chosen_len = hi - lo
+    }
+  }
+  next.opt_value_len = 0
+  next.opt_selected = false
+  ret next
+}
+
 struct AttrArgs { html:[]u8, tag_start:i64, tag_end:i64, attr_name:[]u8, pool:[]u8, pool_off:i64, out_len:[]i64 }
 fn extract_attr_to_pool(a:AttrArgs) -> i64 {
   html := a.html
@@ -150,8 +190,23 @@ fn extract_attr_to_pool(a:AttrArgs) -> i64 {
   alen := len(attr_name)
   i := tag_start
   out_len[0] = 0
+  scan_quote := 0
 
   for i + alen + 2 < tag_end {
+    // Skip quoted values of other attributes, so
+    // title=" href=/wrong" never shadows the real href.
+    if scan_quote != 0 {
+      if i64(html[i]) == scan_quote { scan_quote = 0 }
+      i += 1
+      continue
+    }
+    if html[i] == 34 || html[i] == 39 {
+      k := i - 1
+      for k > tag_start && is_space(html[k]) { k -= 1 }
+      if html[k] == 61 { scan_quote = i64(html[i]) }
+      i += 1
+      continue
+    }
     prev := html[i - 1]
     if is_space(prev) || prev == 47 {
       matched := true
@@ -257,6 +312,84 @@ fn pool_contains_ci(pool: []u8, off: i64, count: i64, needle: []u8) -> bool {
       if to_lower_ascii(pool[off + i + j]) != needle[j] { ok = false }
     }
     if ok { ret true }
+  }
+  ret false
+}
+
+// Case-insensitive equality of a pool slice (trimmed) to a literal.
+fn pool_eq_ci(pool: []u8, off: i64, count: i64, lit: []u8) -> bool {
+  lo := off
+  hi := off + count
+  for lo < hi && is_space(pool[lo]) { lo += 1 }
+  for hi > lo && is_space(pool[hi - 1]) { hi -= 1 }
+  if hi - lo != len(lit) { ret false }
+  for i in 0..len(lit) {
+    if to_lower_ascii(pool[lo + i]) != lit[i] { ret false }
+  }
+  ret true
+}
+
+// Boolean/valued attribute presence: <input hidden>,
+// <input checked>, <select multiple>. The name must stand
+// alone (space or '/' before, space/'/'/'='/'>' after) so
+// "hidden" never matches "data-hidden" or "hiddenx".
+fn has_attr(html: []u8, tag_start: i64, tag_end: i64, name: []u8) -> bool {
+  nlen := len(name)
+  i := tag_start
+  quote := 0
+  for i + nlen <= tag_end {
+    // A word inside a quoted value (title="hidden") is not
+    // an attribute.
+    if quote != 0 {
+      if i64(html[i]) == quote { quote = 0 }
+      i += 1
+      continue
+    }
+    if html[i] == 34 || html[i] == 39 {
+      k := i - 1
+      for k > tag_start && is_space(html[k]) { k -= 1 }
+      if html[k] == 61 { quote = i64(html[i]) }
+      i += 1
+      continue
+    }
+    prev := html[i - 1]
+    if is_space(prev) || prev == 47 {
+      matched := true
+      for j in 0..nlen {
+        if to_lower_ascii(html[i + j]) != name[j] { matched = false }
+      }
+      if matched {
+        after := i + nlen
+        if after >= tag_end { ret true }
+        c := html[after]
+        if is_space(c) || c == 47 || c == 61 || c == 62 { ret true }
+      }
+    }
+    i += 1
+  }
+  ret false
+}
+
+// Substring test ignoring spaces/tabs in the pool slice, so a
+// style of "display : none" matches needle "display:none".
+fn pool_contains_ci_nospace(pool: []u8, off: i64, count: i64, needle: []u8) -> bool {
+  nlen := len(needle)
+  start := 0
+  for start < count {
+    j := 0
+    k := start
+    for k < count && j < nlen {
+      c := pool[off + k]
+      if c == 32 || c == 9 {
+        k += 1
+        continue
+      }
+      if to_lower_ascii(c) != needle[j] { break }
+      j += 1
+      k += 1
+    }
+    if j == nlen { ret true }
+    start += 1
   }
   ret false
 }
@@ -541,6 +674,21 @@ fn resolve_url(base: []u8, base_len: i64, href: []u8) -> []u8 {
   ret sub(out, 0, p)
 }
 
+fn is_heading_tag(html: []u8, tag_pos: i64) -> bool {
+  ret match_tag_name(html, tag_pos, "h1") || match_tag_name(html, tag_pos, "h2")
+    || match_tag_name(html, tag_pos, "h3") || match_tag_name(html, tag_pos, "h4")
+    || match_tag_name(html, tag_pos, "h5") || match_tag_name(html, tag_pos, "h6")
+}
+
+fn is_paragraph(k: NodeKind) -> bool {
+  match k {
+    Paragraph => { ret true }
+    Heading => {} Code => {} Link => {} Input => {} Button => {}
+    ListItem => {} Quote => {} Rule => {} TableRow => {} Image => {} Media => {}
+  }
+  ret false
+}
+
 fn is_link_kind(k: NodeKind) -> bool {
   match k {
     Link => { ret true }
@@ -550,7 +698,677 @@ fn is_link_kind(k: NodeKind) -> bool {
   ret false
 }
 
-fn parse_gist(html: []u8) -> GistDoc {
+// ---- Charset normalisation ----
+// The font is ASCII, so page bytes are transcoded to ASCII
+// approximations before parsing (same house style as entity
+// decoding: e-acute -> e, smart quotes -> ', CJK -> ?).
+// Display text is approximated; non-ASCII inside URL
+// attributes is percent-encoded instead, so links still
+// point where the page pointed. Charset comes from a BOM,
+// a <meta charset> / http-equiv in the first 1024 bytes, or
+// sniffing (UTF-16 NUL pattern, valid UTF-8, else
+// windows-1252). The HTTP header charset is not visible to
+// the parser (curl shim drops headers); sniffing covers the
+// common header-only UTF-8 / windows-1252 cases.
+//
+// Modes: 0 utf-8, 1 windows-1252/latin, 2 utf-16le,
+// 3 utf-16be, 4 shift_jis, 5 euc-jp, 6 gb/big5/euc-kr pair,
+// 7 iso-2022-jp, 8 windows-1251, 10 iso-8859-7 greek,
+// 11 iso-8859-15, 12 other single-byte script (high -> ?).
+
+// One ASCII byte for a codepoint, 0 = drop (combining marks,
+// zero-width, emoji/symbols), '?' = real text we cannot paint.
+fn cp_ascii(cp: i64) -> i64 {
+  if cp >= 32 && cp < 127 { ret cp }
+  if cp == 9 || cp == 10 || cp == 13 { ret cp }
+  if cp < 32 { ret 32 }
+  if cp == 160 { ret 32 }
+  if cp == 161 { ret 33 }
+  if cp == 162 || cp == 169 { ret 99 }
+  if cp == 163 { ret 76 }
+  if cp == 165 { ret 89 }
+  if cp == 166 { ret 124 }
+  if cp == 167 { ret 83 }
+  if cp == 168 || cp == 180 { ret 39 }
+  if cp == 170 { ret 97 }
+  if cp == 171 { ret 60 }
+  if cp == 172 { ret 45 }
+  if cp == 173 { ret 0 }
+  if cp == 174 { ret 82 }
+  if cp == 175 { ret 45 }
+  if cp == 176 { ret 111 }
+  if cp == 177 { ret 43 }
+  if cp == 178 { ret 50 }
+  if cp == 179 { ret 51 }
+  if cp == 181 { ret 117 }
+  if cp == 182 { ret 80 }
+  if cp == 183 { ret 46 }
+  if cp == 184 { ret 44 }
+  if cp == 185 { ret 49 }
+  if cp == 186 { ret 111 }
+  if cp == 187 { ret 62 }
+  if cp >= 192 && cp < 256 {
+    tbl := "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy"
+    ret i64(tbl[cp - 192])
+  }
+  if cp >= 256 && cp < 384 {
+    tbl := "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs"
+    ret i64(tbl[cp - 256])
+  }
+  if cp == 402 { ret 102 }
+  if cp >= 768 && cp < 880 { ret 0 }
+  if cp >= 913 && cp < 970 {
+    tbl := "ABGDEZETIKLMNXOPR?STYFXPOIYaeeiuabgdezetiklmnxoprsstyfxpo"
+    ret i64(tbl[cp - 913])
+  }
+  if cp == 1025 { ret 69 }
+  if cp == 1105 { ret 101 }
+  if cp == 1028 { ret 69 }
+  if cp == 1108 { ret 101 }
+  if cp == 1031 { ret 73 }
+  if cp == 1111 { ret 105 }
+  if cp == 1030 || cp == 1110 { ret 73 }
+  if cp == 1168 { ret 71 }
+  if cp == 1169 { ret 103 }
+  if cp >= 1040 && cp < 1104 {
+    tbl := "ABVGDEZZIIKLMNOPRSTUFHCCSS\"Y'EYYabvgdezziiklmnoprstufhccss\"y'eyy"
+    ret i64(tbl[cp - 1040])
+  }
+  if cp >= 8203 && cp <= 8207 { ret 0 }
+  if cp >= 8208 && cp <= 8212 { ret 45 }
+  if cp == 8216 || cp == 8217 || cp == 8242 { ret 39 }
+  if cp == 8220 || cp == 8221 || cp == 8243 { ret 34 }
+  if cp == 8224 || cp == 8225 { ret 43 }
+  if cp == 8226 { ret 46 }
+  if cp == 8230 { ret 46 }
+  if cp == 8240 { ret 37 }
+  if cp == 8249 { ret 60 }
+  if cp == 8250 { ret 62 }
+  if cp == 8260 { ret 47 }
+  if cp == 8364 { ret 69 }
+  if cp == 8451 { ret 67 }
+  if cp == 8592 || cp == 8656 { ret 60 }
+  if cp == 8593 { ret 94 }
+  if cp == 8594 || cp == 8658 { ret 62 }
+  if cp == 8595 { ret 118 }
+  if cp == 8596 { ret 45 }
+  if cp == 8800 { ret 61 }
+  if cp == 8804 { ret 60 }
+  if cp == 8805 { ret 62 }
+  if cp == 9733 { ret 42 }
+  if cp == 10003 { ret 43 }
+  if cp == 64256 { ret 102 }
+  if cp == 64257 { ret 102 }
+  if cp == 64258 { ret 102 }
+  if cp == 65279 { ret 0 }
+  // Pictographs / dingbats / misc symbols: decoration, drop.
+  if cp >= 9728 && cp < 10176 { ret 0 }
+  if cp >= 126976 { ret 0 }
+  ret 63
+}
+
+// Emit a codepoint as ASCII, with digraphs where one letter
+// would lose the sound (ae, oe, ss, th, zh, shch, yu, ya...).
+fn emit_cp(buf: []u8, pos: i64, cp: i64) -> i64 {
+  digraph := ""
+  if cp == 198 { digraph = "AE" }
+  else if cp == 230 { digraph = "ae" }
+  else if cp == 338 { digraph = "OE" }
+  else if cp == 339 { digraph = "oe" }
+  else if cp == 223 { digraph = "ss" }
+  else if cp == 222 { digraph = "Th" }
+  else if cp == 254 { digraph = "th" }
+  else if cp == 920 { digraph = "Th" }
+  else if cp == 952 { digraph = "th" }
+  else if cp == 934 { digraph = "Ph" }
+  else if cp == 966 { digraph = "ph" }
+  else if cp == 935 { digraph = "Ch" }
+  else if cp == 967 { digraph = "ch" }
+  else if cp == 936 { digraph = "Ps" }
+  else if cp == 968 { digraph = "ps" }
+  else if cp == 1046 { digraph = "Zh" }
+  else if cp == 1078 { digraph = "zh" }
+  else if cp == 1061 { digraph = "Kh" }
+  else if cp == 1093 { digraph = "kh" }
+  else if cp == 1062 { digraph = "Ts" }
+  else if cp == 1094 { digraph = "ts" }
+  else if cp == 1063 { digraph = "Ch" }
+  else if cp == 1095 { digraph = "ch" }
+  else if cp == 1064 { digraph = "Sh" }
+  else if cp == 1096 { digraph = "sh" }
+  else if cp == 1065 { digraph = "Shch" }
+  else if cp == 1097 { digraph = "shch" }
+  else if cp == 1070 { digraph = "Yu" }
+  else if cp == 1102 { digraph = "yu" }
+  else if cp == 1071 { digraph = "Ya" }
+  else if cp == 1103 { digraph = "ya" }
+  else if cp == 1025 { digraph = "Yo" }
+  else if cp == 1105 { digraph = "yo" }
+  else if cp == 64256 { digraph = "ff" }
+  else if cp == 64257 { digraph = "fi" }
+  else if cp == 64258 { digraph = "fl" }
+  if len(digraph) > 0 {
+    p := pos
+    for k in 0..len(digraph) { buf[p] = digraph[k]; p += 1 }
+    ret p
+  }
+  b := cp_ascii(cp)
+  if b == 0 { ret pos }
+  buf[pos] = u8(b)
+  ret pos + 1
+}
+
+fn bytes_eq_ci(html: []u8, off: i64, count: i64, lit: []u8) -> bool {
+  if count != len(lit) { ret false }
+  for i in 0..count {
+    if to_lower_ascii(html[off + i]) != lit[i] { ret false }
+  }
+  ret true
+}
+
+fn charset_label_mode(html: []u8, off: i64, count: i64) -> i64 {
+  if bytes_eq_ci(html, off, count, "utf-8") || bytes_eq_ci(html, off, count, "utf8")
+    || bytes_eq_ci(html, off, count, "unicode-1-1-utf-8") { ret 0 }
+  if bytes_eq_ci(html, off, count, "utf-16") || bytes_eq_ci(html, off, count, "utf-16le") { ret 2 }
+  if bytes_eq_ci(html, off, count, "utf-16be") { ret 3 }
+  if bytes_eq_ci(html, off, count, "iso-8859-15") || bytes_eq_ci(html, off, count, "latin9") { ret 11 }
+  if bytes_eq_ci(html, off, count, "shift_jis") || bytes_eq_ci(html, off, count, "shift-jis")
+    || bytes_eq_ci(html, off, count, "sjis") || bytes_eq_ci(html, off, count, "x-sjis")
+    || bytes_eq_ci(html, off, count, "windows-31j") || bytes_eq_ci(html, off, count, "csshiftjis") { ret 4 }
+  if bytes_eq_ci(html, off, count, "euc-jp") { ret 5 }
+  if bytes_eq_ci(html, off, count, "iso-2022-jp") { ret 7 }
+  if bytes_eq_ci(html, off, count, "gb2312") || bytes_eq_ci(html, off, count, "gbk")
+    || bytes_eq_ci(html, off, count, "gb18030") || bytes_eq_ci(html, off, count, "gb_2312")
+    || bytes_eq_ci(html, off, count, "big5") || bytes_eq_ci(html, off, count, "big5-hkscs")
+    || bytes_eq_ci(html, off, count, "euc-kr") || bytes_eq_ci(html, off, count, "windows-949")
+    || bytes_eq_ci(html, off, count, "ks_c_5601-1987") { ret 6 }
+  if bytes_eq_ci(html, off, count, "windows-1251") || bytes_eq_ci(html, off, count, "cp1251")
+    || bytes_eq_ci(html, off, count, "x-cp1251") || bytes_eq_ci(html, off, count, "iso-8859-5") { ret 8 }
+  if bytes_eq_ci(html, off, count, "iso-8859-7") || bytes_eq_ci(html, off, count, "windows-1253")
+    || bytes_eq_ci(html, off, count, "greek") { ret 10 }
+  if bytes_eq_ci(html, off, count, "iso-8859-8") || bytes_eq_ci(html, off, count, "windows-1255")
+    || bytes_eq_ci(html, off, count, "windows-1256") || bytes_eq_ci(html, off, count, "iso-8859-6")
+    || bytes_eq_ci(html, off, count, "windows-874") || bytes_eq_ci(html, off, count, "iso-8859-11") { ret 12 }
+  if bytes_eq_ci(html, off, count, "iso-8859-1") || bytes_eq_ci(html, off, count, "latin1")
+    || bytes_eq_ci(html, off, count, "iso8859-1") || bytes_eq_ci(html, off, count, "iso_8859-1")
+    || bytes_eq_ci(html, off, count, "windows-1252") || bytes_eq_ci(html, off, count, "cp1252")
+    || bytes_eq_ci(html, off, count, "us-ascii") || bytes_eq_ci(html, off, count, "ascii")
+    || bytes_eq_ci(html, off, count, "iso-8859-2") || bytes_eq_ci(html, off, count, "windows-1250")
+    || bytes_eq_ci(html, off, count, "iso-8859-9") || bytes_eq_ci(html, off, count, "windows-1254")
+    || bytes_eq_ci(html, off, count, "latin5") { ret 1 }
+  ret -1
+}
+
+// Detect mode; out_start[0] = first content byte (past BOM).
+fn detect_charset(html: []u8, out_start: []i64) -> i64 {
+  n := len(html)
+  out_start[0] = 0
+  if n >= 3 && html[0] == 239 && html[1] == 187 && html[2] == 191 {
+    out_start[0] = 3
+    ret 0
+  }
+  if n >= 2 && html[0] == 255 && html[1] == 254 {
+    out_start[0] = 2
+    ret 2
+  }
+  if n >= 2 && html[0] == 254 && html[1] == 255 {
+    out_start[0] = 2
+    ret 3
+  }
+  // <meta ... charset=...> within the first 1024 bytes. Only
+  // inside a meta tag, so prose mentioning charset is safe.
+  scan := n
+  if scan > 1024 { scan = 1024 }
+  i := 0
+  for i + 5 < scan {
+    if html[i] == 60 && match_tag_name(html, i + 1, "meta") {
+      tag_end := i + 5
+      for tag_end < scan && html[tag_end] != 62 { tag_end += 1 }
+      j := i + 5
+      for j + 7 < tag_end {
+        if bytes_eq_ci(html, j, 7, "charset") {
+          k := j + 7
+          for k < tag_end && is_space(html[k]) { k += 1 }
+          if k < tag_end && html[k] == 61 {
+            k += 1
+            for k < tag_end && is_space(html[k]) { k += 1 }
+            if k < tag_end && (html[k] == 34 || html[k] == 39) { k += 1 }
+            t_start := k
+            for k < tag_end {
+              c := html[k]
+              if (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+                || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 {
+                k += 1
+              } else {
+                break
+              }
+            }
+            mode := charset_label_mode(html, t_start, k - t_start)
+            if mode >= 0 { ret mode }
+          }
+        }
+        j += 1
+      }
+      i = tag_end
+    }
+    i += 1
+  }
+  // Sniff UTF-16 without BOM: NULs on one parity only.
+  probe := n
+  if probe > 512 { probe = 512 }
+  if probe >= 64 {
+    even_zero := 0
+    odd_zero := 0
+    for k in 0..probe {
+      if html[k] == 0 {
+        if k - (k / 2) * 2 == 0 { even_zero += 1 } else { odd_zero += 1 }
+      }
+    }
+    if odd_zero * 4 > probe && even_zero * 20 < probe { ret 2 }
+    if even_zero * 4 > probe && odd_zero * 20 < probe { ret 3 }
+  }
+  // Sniff UTF-8 vs windows-1252.
+  has_high := false
+  multi := 0
+  invalid := 0
+  k := 0
+  for k < n {
+    c := html[k]
+    if c < 128 {
+      k += 1
+      continue
+    }
+    has_high = true
+    need := 0
+    if c >= 194 && c <= 223 { need = 1 }
+    else if c >= 224 && c <= 239 { need = 2 }
+    else if c >= 240 && c <= 244 { need = 3 }
+    if need == 0 || k + need >= n {
+      invalid += 1
+      k += 1
+      continue
+    }
+    ok := true
+    for t in 1..need + 1 {
+      if html[k + t] < 128 || html[k + t] > 191 { ok = false }
+    }
+    if ok {
+      multi += 1
+      k += need + 1
+    } else {
+      invalid += 1
+      k += 1
+    }
+  }
+  if has_high && multi > 0 && invalid == 0 { ret 0 }
+  if has_high { ret 1 }
+  ret 0
+}
+
+// windows-1252 byte 0x80..0x9F -> codepoint.
+fn cp1252_high(b: i64) -> i64 {
+  if b == 128 { ret 8364 }
+  if b == 130 { ret 8218 }
+  if b == 131 { ret 402 }
+  if b == 132 { ret 8222 }
+  if b == 133 { ret 8230 }
+  if b == 134 { ret 8224 }
+  if b == 135 { ret 8225 }
+  if b == 136 { ret 710 }
+  if b == 137 { ret 8240 }
+  if b == 138 { ret 352 }
+  if b == 139 { ret 8249 }
+  if b == 140 { ret 338 }
+  if b == 142 { ret 381 }
+  if b == 145 { ret 8216 }
+  if b == 146 { ret 8217 }
+  if b == 147 { ret 8220 }
+  if b == 148 { ret 8221 }
+  if b == 149 { ret 8226 }
+  if b == 150 { ret 8211 }
+  if b == 151 { ret 8212 }
+  if b == 152 { ret 732 }
+  if b == 153 { ret 8482 }
+  if b == 154 { ret 353 }
+  if b == 155 { ret 8250 }
+  if b == 156 { ret 339 }
+  if b == 158 { ret 382 }
+  if b == 159 { ret 376 }
+  ret b
+}
+
+// Decode one character at html[i] in the given mode.
+// out_cp[0] = codepoint (0x4E00 placeholder for CJK we
+// cannot paint, so URL percent-encoding still triggers).
+// Returns the next index. ISO-2022-JP escape state is
+// handled by the caller; here it decodes as ASCII.
+fn decode_next(html: []u8, i: i64, mode: i64, out_cp: []i64) -> i64 {
+  n := len(html)
+  b := i64(html[i])
+  if mode == 2 || mode == 3 {
+    if i + 1 >= n { out_cp[0] = 63; ret n }
+    unit := i64(html[i]) + i64(html[i + 1]) * 256
+    if mode == 3 { unit = i64(html[i]) * 256 + i64(html[i + 1]) }
+    if unit >= 55296 && unit <= 56319 && i + 3 < n {
+      lo := i64(html[i + 2]) + i64(html[i + 3]) * 256
+      if mode == 3 { lo = i64(html[i + 2]) * 256 + i64(html[i + 3]) }
+      if lo >= 56320 && lo <= 57343 {
+        out_cp[0] = 65536 + (unit - 55296) * 1024 + (lo - 56320)
+        ret i + 4
+      }
+    }
+    if unit >= 55296 && unit <= 57343 { out_cp[0] = 63; ret i + 2 }
+    out_cp[0] = unit
+    ret i + 2
+  }
+  if b < 128 {
+    out_cp[0] = b
+    ret i + 1
+  }
+  if mode == 0 {
+    need := 0
+    cp := 0
+    if b >= 194 && b <= 223 { need = 1; cp = b - 192 }
+    else if b >= 224 && b <= 239 { need = 2; cp = b - 224 }
+    else if b >= 240 && b <= 244 { need = 3; cp = b - 240 }
+    if need == 0 || i + need >= n { out_cp[0] = 63; ret i + 1 }
+    for t in 1..need + 1 {
+      cb := i64(html[i + t])
+      if cb < 128 || cb > 191 { out_cp[0] = 63; ret i + 1 }
+      cp = cp * 64 + cb - 128
+    }
+    if (need == 1 && cp < 128) || (need == 2 && cp < 2048)
+      || (need == 3 && cp < 65536) || cp > 1114111
+      || (cp >= 55296 && cp <= 57343) {
+      out_cp[0] = 63
+      ret i + 1
+    }
+    out_cp[0] = cp
+    ret i + need + 1
+  }
+  if mode == 1 || mode == 11 {
+    if mode == 11 {
+      if b == 164 { out_cp[0] = 8364; ret i + 1 }
+      if b == 166 { out_cp[0] = 352; ret i + 1 }
+      if b == 168 { out_cp[0] = 353; ret i + 1 }
+      if b == 180 { out_cp[0] = 381; ret i + 1 }
+      if b == 184 { out_cp[0] = 382; ret i + 1 }
+      if b == 188 { out_cp[0] = 338; ret i + 1 }
+      if b == 189 { out_cp[0] = 339; ret i + 1 }
+      if b == 190 { out_cp[0] = 376; ret i + 1 }
+    }
+    if b >= 128 && b < 160 { out_cp[0] = cp1252_high(b); ret i + 1 }
+    out_cp[0] = b
+    ret i + 1
+  }
+  if mode == 8 {
+    if b >= 192 { out_cp[0] = 1040 + b - 192; ret i + 1 }
+    if b == 168 { out_cp[0] = 1025; ret i + 1 }
+    if b == 184 { out_cp[0] = 1105; ret i + 1 }
+    if b >= 128 && b < 160 { out_cp[0] = cp1252_high(b); ret i + 1 }
+    out_cp[0] = b
+    ret i + 1
+  }
+  if mode == 10 {
+    if b >= 192 { out_cp[0] = b + 720; ret i + 1 }
+    if b >= 128 && b < 160 { out_cp[0] = cp1252_high(b); ret i + 1 }
+    out_cp[0] = b
+    ret i + 1
+  }
+  if mode == 12 {
+    out_cp[0] = 63
+    ret i + 1
+  }
+  if mode == 4 {
+    if b >= 161 && b <= 223 { out_cp[0] = 19968; ret i + 1 }
+    if (b >= 129 && b <= 159) || (b >= 224 && b <= 252) {
+      if i + 1 < n {
+        t := i64(html[i + 1])
+        if (t >= 64 && t <= 126) || (t >= 128 && t <= 252) {
+          out_cp[0] = 19968
+          ret i + 2
+        }
+      }
+    }
+    out_cp[0] = 63
+    ret i + 1
+  }
+  if mode == 5 {
+    if b == 142 && i + 1 < n { out_cp[0] = 19968; ret i + 2 }
+    if b == 143 && i + 2 < n { out_cp[0] = 19968; ret i + 3 }
+    if b >= 161 && i + 1 < n && html[i + 1] >= 161 {
+      out_cp[0] = 19968
+      ret i + 2
+    }
+    out_cp[0] = 63
+    ret i + 1
+  }
+  if mode == 6 {
+    // GB18030 four-byte form.
+    if i + 3 < n && html[i + 1] >= 48 && html[i + 1] <= 57
+      && html[i + 2] >= 129 && html[i + 3] >= 48 && html[i + 3] <= 57 {
+      out_cp[0] = 19968
+      ret i + 4
+    }
+    if i + 1 < n && html[i + 1] >= 64 && html[i + 1] != 127 {
+      out_cp[0] = 19968
+      ret i + 2
+    }
+    out_cp[0] = 63
+    ret i + 1
+  }
+  out_cp[0] = 63
+  ret i + 1
+}
+
+fn word_is_url_attr(word: []u8, wlen: i64) -> bool {
+  if bytes_eq_ci(word, 0, wlen, "href") || bytes_eq_ci(word, 0, wlen, "src")
+    || bytes_eq_ci(word, 0, wlen, "action") || bytes_eq_ci(word, 0, wlen, "poster")
+    || bytes_eq_ci(word, 0, wlen, "cite") || bytes_eq_ci(word, 0, wlen, "data")
+    || bytes_eq_ci(word, 0, wlen, "background") || bytes_eq_ci(word, 0, wlen, "formaction")
+    || bytes_eq_ci(word, 0, wlen, "longdesc") || bytes_eq_ci(word, 0, wlen, "srcset")
+    || bytes_eq_ci(word, 0, wlen, "content") {
+    ret true
+  }
+  // data-src, data-lazy-src, xlink:href, data-srcset, ...
+  if wlen > 3 && bytes_eq_ci(word, wlen - 3, 3, "src") { ret true }
+  if wlen > 4 && bytes_eq_ci(word, wlen - 4, 4, "href") { ret true }
+  if wlen > 6 && bytes_eq_ci(word, wlen - 6, 6, "srcset") { ret true }
+  ret false
+}
+
+fn emit_pct(buf: []u8, pos: i64, byte: i64) -> i64 {
+  hex := "0123456789ABCDEF"
+  buf[pos] = 37
+  buf[pos + 1] = hex[byte / 16]
+  buf[pos + 2] = hex[byte - (byte / 16) * 16]
+  ret pos + 3
+}
+
+// Transcode page bytes to ASCII approximations. Non-ASCII in
+// a URL attribute value is percent-encoded from its original
+// bytes (UTF-8 bytes for UTF-16 pages) so the link target
+// survives; everywhere else it becomes readable ASCII.
+fn normalize_charset(html: []u8) -> []u8 {
+  start_slot := alloc(i64, 1)
+  mode := detect_charset(html, start_slot)
+  i := start_slot[0]
+  n := len(html)
+  if mode != 2 && mode != 3 && mode != 7 {
+    ascii := true
+    for k in i..n {
+      if html[k] >= 128 { ascii = false }
+    }
+    if ascii && i == 0 { ret html }
+    if ascii { ret sub(html, i, n) }
+  }
+  out := alloc(u8, n * 4 + 64)
+  p := 0
+  cp_slot := alloc(i64, 1)
+  in_tag := false
+  quote := 0
+  value_url := false
+  unquoted_value := false
+  awaiting_value := false
+  word := alloc(u8, 32)
+  wlen := 0
+  pending := alloc(u8, 32)
+  plen := 0
+  iso_kanji := false
+  iso_kana := false
+  for i < n {
+    // ISO-2022-JP escape sequences switch character sets.
+    if mode == 7 && html[i] == 27 && i + 2 < n {
+      if html[i + 1] == 40 && (html[i + 2] == 66 || html[i + 2] == 74) {
+        iso_kanji = false
+        iso_kana = false
+        i += 3
+        continue
+      }
+      if html[i + 1] == 40 && html[i + 2] == 73 {
+        iso_kanji = false
+        iso_kana = true
+        i += 3
+        continue
+      }
+      if html[i + 1] == 36 && (html[i + 2] == 64 || html[i + 2] == 66) {
+        iso_kanji = true
+        iso_kana = false
+        i += 3
+        continue
+      }
+      if html[i + 1] == 36 && html[i + 2] == 40 && i + 3 < n {
+        iso_kanji = true
+        iso_kana = false
+        i += 4
+        continue
+      }
+    }
+    if mode == 7 && iso_kanji && html[i] >= 33 && html[i] <= 126 {
+      out[p] = 63
+      p += 1
+      i += 2
+      if i > n { i = n }
+      continue
+    }
+    if mode == 7 && iso_kana && html[i] >= 33 && html[i] <= 95 {
+      out[p] = 63
+      p += 1
+      i += 1
+      continue
+    }
+    i0 := i
+    i = decode_next(html, i, mode, cp_slot)
+    cp := cp_slot[0]
+    if cp == 0 { continue }
+    if in_tag && quote == 0 && !unquoted_value && !awaiting_value && cp < 128 {
+      c := cp
+      if (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+        || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 58 {
+        if wlen < 32 { word[wlen] = u8(c); wlen += 1 }
+      } else if c == 61 {
+        if wlen > 0 {
+          value_url = word_is_url_attr(word, wlen)
+        } else {
+          value_url = word_is_url_attr(pending, plen)
+        }
+        wlen = 0
+        plen = 0
+        awaiting_value = true
+      } else {
+        if wlen > 0 {
+          for k in 0..wlen { pending[k] = word[k] }
+          plen = wlen
+          wlen = 0
+        }
+        if c == 62 {
+          in_tag = false
+          value_url = false
+          unquoted_value = false
+          awaiting_value = false
+          plen = 0
+        }
+      }
+      out[p] = u8(c)
+      p += 1
+      continue
+    }
+    if in_tag && awaiting_value && cp < 128
+      && (cp == 32 || cp == 9 || cp == 10 || cp == 13) {
+      out[p] = u8(cp)
+      p += 1
+      continue
+    }
+    if in_tag && awaiting_value && (cp == 34 || cp == 39) {
+      quote = cp
+      awaiting_value = false
+      out[p] = u8(cp)
+      p += 1
+      continue
+    }
+    if in_tag && awaiting_value {
+      awaiting_value = false
+      unquoted_value = true
+    }
+    if in_tag && quote != 0 && cp == quote {
+      quote = 0
+      value_url = false
+      out[p] = u8(cp)
+      p += 1
+      continue
+    }
+    if in_tag && quote == 0 && unquoted_value && cp < 128
+      && (cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 62) {
+      unquoted_value = false
+      value_url = false
+      if cp == 62 { in_tag = false }
+      out[p] = u8(cp)
+      p += 1
+      continue
+    }
+    if in_tag && quote == 0 && !unquoted_value && cp >= 128 {
+      p = emit_cp(out, p, cp)
+      continue
+    }
+    if !in_tag && cp == 60 {
+      in_tag = true
+      wlen = 0
+      plen = 0
+      value_url = false
+      unquoted_value = false
+      awaiting_value = false
+      out[p] = 60
+      p += 1
+      continue
+    }
+    if cp >= 128 && in_tag && value_url && (quote != 0 || unquoted_value) {
+      if mode == 2 || mode == 3 {
+        // Percent-encode the UTF-8 form of the character.
+        if cp < 2048 {
+          p = emit_pct(out, p, 192 + cp / 64)
+          p = emit_pct(out, p, 128 + cp - (cp / 64) * 64)
+        } else if cp < 65536 {
+          p = emit_pct(out, p, 224 + cp / 4096)
+          p = emit_pct(out, p, 128 + (cp / 64) - (cp / 4096) * 64)
+          p = emit_pct(out, p, 128 + cp - (cp / 64) * 64)
+        } else {
+          p = emit_pct(out, p, 240 + cp / 262144)
+          p = emit_pct(out, p, 128 + (cp / 4096) - (cp / 262144) * 64)
+          p = emit_pct(out, p, 128 + (cp / 64) - (cp / 4096) * 64)
+          p = emit_pct(out, p, 128 + cp - (cp / 64) * 64)
+        }
+      } else {
+        for k in i0..i { p = emit_pct(out, p, i64(html[k])) }
+      }
+      continue
+    }
+    p = emit_cp(out, p, cp)
+  }
+  ret sub(out, 0, p)
+}
+
+fn parse_gist(html_in: []u8) -> GistDoc {
+  html := normalize_charset(html_in)
   hlen := len(html)
   max_nodes := 4096
   // Text + every extracted attribute copy lives here; an image
@@ -600,6 +1418,24 @@ fn parse_gist(html: []u8) -> GistDoc {
   btn_label_off := 0
   btn_label_len := 0
   anchor_img_linked := false
+  heading_ctx := 0
+  // <select>: options accumulate in the pool; the node shows
+  // the chosen (selected, else first) option + option count.
+  sel := SelState {
+    active: false, name_off: 0, name_len: 0,
+    label_off: 0, label_len: 0, first_off: 0, first_len: 0,
+    chosen_off: 0, chosen_len: 0, count: 0, multiple: false,
+    opt_open: false, opt_start: 0,
+    opt_value_off: 0, opt_value_len: 0, opt_selected: false,
+    p_off: 0,
+  }
+  // <textarea>: literal text content until </textarea>.
+  in_textarea := false
+  ta_name_off := 0
+  ta_name_len := 0
+  ta_ph_off := 0
+  ta_ph_len := 0
+  ta_start := 0
 
   for i < hlen {
     c := html[i]
@@ -624,6 +1460,18 @@ fn parse_gist(html: []u8) -> GistDoc {
         tag_end += 1
       }
 
+      // <textarea> content is literal text: tags and comments
+      // inside it are the field's value, not markup. Only
+      // </textarea> ends it (handled in the closing branch).
+      if in_textarea && !(i + 1 < hlen && html[i + 1] == 47
+        && match_tag_name(html, i + 2, "textarea")) {
+        for k in i..tag_end + 1 {
+          if k < hlen { pool[p_off] = html[k]; p_off += 1 }
+        }
+        i = tag_end + 1
+        continue
+      }
+
       if i + 3 < hlen && html[i + 1] == 33 && html[i + 2] == 45 && html[i + 3] == 45 {
         for i + 2 < hlen {
           if html[i] == 45 && html[i + 1] == 45 && html[i + 2] == 62 {
@@ -646,8 +1494,8 @@ fn parse_gist(html: []u8) -> GistDoc {
         || match_tag_name(html, tag_pos, "svg")
         || match_tag_name(html, tag_pos, "noscript")
         || match_tag_name(html, tag_pos, "iframe")
-        || match_tag_name(html, tag_pos, "select")
-        || match_tag_name(html, tag_pos, "textarea") {
+        || match_tag_name(html, tag_pos, "datalist")
+        || match_tag_name(html, tag_pos, "template") {
         if is_closing {
           if skip_depth > 0 { skip_depth -= 1 }
         } else {
@@ -658,6 +1506,64 @@ fn parse_gist(html: []u8) -> GistDoc {
       }
 
       if skip_depth > 0 {
+        i = tag_end + 1
+        continue
+      }
+
+      // Inside <select>, only option/optgroup structure counts;
+      // any other tag is ignored, option text is captured by
+      // the text branch. </select> (or a nested <select>, which
+      // browsers treat as closing) emits the field node:
+      // chosen option as text, name as target, aria-label/
+      // title as aux, option count in img_w, level 6.
+      if sel.active {
+        if match_tag_name(html, tag_pos, "option") && !is_closing {
+          sel.p_off = p_off
+          sel = sel_finish_option(sel, pool)
+          p_off = sel.p_off
+          sel.opt_value_off = p_off
+          p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"value", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+          sel.opt_value_len = attr_len_slot[0]
+          sel.opt_selected = has_attr(html, tag_pos, tag_end, "selected")
+          sel.opt_start = p_off
+          sel.opt_open = true
+        } else if match_tag_name(html, tag_pos, "option")
+          || match_tag_name(html, tag_pos, "optgroup") {
+          sel.p_off = p_off
+          sel = sel_finish_option(sel, pool)
+          p_off = sel.p_off
+        } else if match_tag_name(html, tag_pos, "select") {
+          sel.p_off = p_off
+          sel = sel_finish_option(sel, pool)
+          p_off = sel.p_off
+          if n_cnt < max_nodes {
+            disp_off := sel.chosen_off
+            disp_len := sel.chosen_len
+            if disp_len == 0 { disp_off = sel.first_off; disp_len = sel.first_len }
+            nodes[n_cnt] = GistNode {
+              kind: NodeKind.Input, text_off: disp_off, text_len: disp_len,
+              target_off: sel.name_off, target_len: sel.name_len,
+              form_id: cur_form_id, level: 6,
+              aux_off: sel.label_off, aux_len: sel.label_len,
+              img_w: sel.count, img_h: 0,
+            }
+            n_cnt += 1
+          }
+          sel.active = false
+          sel.opt_open = false
+        }
+        i = tag_end + 1
+        continue
+      }
+      // Stray option/optgroup outside a select: no field, and
+      // their text must not leak out as a paragraph.
+      if match_tag_name(html, tag_pos, "option")
+        || match_tag_name(html, tag_pos, "optgroup") {
+        if is_closing {
+          if skip_depth > 0 { skip_depth -= 1 }
+        } else {
+          skip_depth += 1
+        }
         i = tag_end + 1
         continue
       }
@@ -674,13 +1580,19 @@ fn parse_gist(html: []u8) -> GistDoc {
       }
 
       // Inline formatting: note it, don't break the block.
+      // Style flags live in cur_level only for Paragraph;
+      // Heading/ListItem/TableRow/Link encode other things
+      // there, so <strong> inside an <h2> must not turn it
+      // into an <h3>, nor renumber a list item.
       if match_tag_name(html, tag_pos, "strong") || match_tag_name(html, tag_pos, "b") {
-        if in_block && !is_closing && cur_level - (cur_level / 2) * 2 == 0 { cur_level += 1 }
+        if in_block && !is_closing && is_paragraph(cur_kind)
+          && cur_level - (cur_level / 2) * 2 == 0 { cur_level += 1 }
         i = tag_end + 1
         continue
       }
       if match_tag_name(html, tag_pos, "em") || match_tag_name(html, tag_pos, "i") {
-        if in_block && !is_closing && (cur_level / 2) - (cur_level / 4) * 2 == 0 { cur_level += 2 }
+        if in_block && !is_closing && is_paragraph(cur_kind)
+          && (cur_level / 2) - (cur_level / 4) * 2 == 0 { cur_level += 2 }
         i = tag_end + 1
         continue
       }
@@ -728,7 +1640,8 @@ fn parse_gist(html: []u8) -> GistDoc {
         // text gets its aria-label/title, else its href, as
         // the clickable label instead of vanishing.
         if blank && is_link_kind(cur_kind) && !anchor_img_linked
-          && !match_tag_name(html, tag_pos, "img") {
+          && !match_tag_name(html, tag_pos, "img")
+          && !is_heading_tag(html, tag_pos) {
           if anchor_label_len > 0 {
             text_off = anchor_label_off
             text_len = anchor_label_len
@@ -796,6 +1709,33 @@ fn parse_gist(html: []u8) -> GistDoc {
         } else if match_tag_name(html, tag_pos, "picture") {
           if picture_depth > 0 { picture_depth -= 1 }
           pic_src_len = 0
+        } else if is_heading_tag(html, tag_pos) {
+          heading_ctx = 0
+        } else if match_tag_name(html, tag_pos, "textarea") && in_textarea {
+          in_textarea = false
+          if n_cnt < max_nodes {
+            blank_ta := true
+            for k in ta_start..p_off {
+              if pool[k] != 32 && pool[k] != 10 && pool[k] != 13 && pool[k] != 9 {
+                blank_ta = false
+              }
+            }
+            lvl_ta := 7
+            disp_off := ta_start
+            disp_len := p_off - ta_start
+            if blank_ta {
+              lvl_ta = 17
+              disp_off = ta_ph_off
+              disp_len = ta_ph_len
+            }
+            nodes[n_cnt] = GistNode {
+              kind: NodeKind.Input, text_off: disp_off, text_len: disp_len,
+              target_off: ta_name_off, target_len: ta_name_len,
+              form_id: cur_form_id, level: lvl_ta,
+              aux_off: ta_ph_off, aux_len: ta_ph_len, img_w: 0, img_h: 0,
+            }
+            n_cnt += 1
+          }
         }
         if !is_cell {
           cur_kind = NodeKind.Paragraph
@@ -879,6 +1819,7 @@ fn parse_gist(html: []u8) -> GistDoc {
           picture_depth += 1
           pic_src_len = 0
         } else if match_tag_name(html, tag_pos, "form") {
+          heading_ctx = 0
           cur_form_id = next_form_id
           next_form_id += 1
           active_form_action_off = p_off
@@ -889,19 +1830,29 @@ fn parse_gist(html: []u8) -> GistDoc {
           cur_level = 0
           block_start = p_off
           in_block = true
-        } else if match_tag_name(html, tag_pos, "h1") || match_tag_name(html, tag_pos, "h2")
-          || match_tag_name(html, tag_pos, "h3") || match_tag_name(html, tag_pos, "h4")
-          || match_tag_name(html, tag_pos, "h5") || match_tag_name(html, tag_pos, "h6") {
-          cur_kind = NodeKind.Heading
-          cur_level = i64(html[tag_pos + 1] - 48)
+        } else if is_heading_tag(html, tag_pos) {
+          // Linked heading, either nesting order, keeps its
+          // heading size and stays clickable: a Link node
+          // whose level is the heading level (1..6).
+          heading_ctx = i64(html[tag_pos + 1] - 48)
+          if anchor_depth > 0 && anchor_len > 0 {
+            cur_kind = NodeKind.Link
+            cur_target_off = anchor_off
+            cur_target_len = anchor_len
+          } else {
+            cur_kind = NodeKind.Heading
+          }
+          cur_level = heading_ctx
           block_start = p_off
           in_block = true
         } else if match_tag_name(html, tag_pos, "pre") {
+          heading_ctx = 0
           cur_kind = NodeKind.Code
           in_code = true
           block_start = p_off
           in_block = true
         } else if match_tag_name(html, tag_pos, "blockquote") {
+          heading_ctx = 0
           quote_depth += 1
           cur_kind = NodeKind.Quote
           block_start = p_off
@@ -914,6 +1865,7 @@ fn parse_gist(html: []u8) -> GistDoc {
             list_depth += 1
           }
         } else if match_tag_name(html, tag_pos, "li") {
+          heading_ctx = 0
           cur_kind = NodeKind.ListItem
           num := 0
           depth := list_depth
@@ -926,6 +1878,7 @@ fn parse_gist(html: []u8) -> GistDoc {
           block_start = p_off
           in_block = true
         } else if match_tag_name(html, tag_pos, "hr") {
+          heading_ctx = 0
           if n_cnt < max_nodes {
             nodes[n_cnt] = GistNode {
               kind: NodeKind.Rule, text_off: p_off, text_len: 0,
@@ -1012,7 +1965,7 @@ fn parse_gist(html: []u8) -> GistDoc {
               nodes[n_cnt] = GistNode {
                 kind: NodeKind.Link, text_off: lbl_off, text_len: lbl_len,
                 target_off: anchor_off, target_len: anchor_len, form_id: 0,
-                level: 0, aux_off: 0, aux_len: 0, img_w: 0, img_h: 0,
+                level: heading_ctx, aux_off: 0, aux_len: 0, img_w: 0, img_h: 0,
               }
               n_cnt += 1
               anchor_img_linked = true
@@ -1116,35 +2069,152 @@ fn parse_gist(html: []u8) -> GistDoc {
             anchor_label_len = attr_len_slot[0]
           }
           cur_kind = NodeKind.Link
+          // Inside a heading the link keeps heading size.
+          cur_level = heading_ctx
           block_start = p_off
           in_block = true
+        } else if match_tag_name(html, tag_pos, "select") {
+          heading_ctx = 0
+          sel = SelState {
+            active: true, name_off: 0, name_len: 0,
+            label_off: 0, label_len: 0, first_off: 0, first_len: 0,
+            chosen_off: 0, chosen_len: 0, count: 0,
+            multiple: has_attr(html, tag_pos, tag_end, "multiple"),
+            opt_open: false, opt_start: 0,
+            opt_value_off: 0, opt_value_len: 0, opt_selected: false,
+            p_off: p_off,
+          }
+          sel.name_off = p_off
+          p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"name", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+          sel.name_len = attr_len_slot[0]
+          sel.label_off = p_off
+          p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"aria-label", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+          sel.label_len = attr_len_slot[0]
+          if sel.label_len == 0 {
+            sel.label_off = p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"title", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            sel.label_len = attr_len_slot[0]
+          }
+          in_block = false
+        } else if match_tag_name(html, tag_pos, "textarea") {
+          heading_ctx = 0
+          ta_name_off = p_off
+          p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"name", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+          ta_name_len = attr_len_slot[0]
+          ta_ph_off = p_off
+          p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"placeholder", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+          ta_ph_len = attr_len_slot[0]
+          if ta_ph_len == 0 {
+            ta_ph_off = p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"aria-label", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            ta_ph_len = attr_len_slot[0]
+          }
+          ta_start = p_off
+          in_textarea = true
+          in_block = false
         } else if match_tag_name(html, tag_pos, "input") {
-          if n_cnt < max_nodes {
+          heading_ctx = 0
+          // Type decides the field: hidden fields are not
+          // rendered at all (nor are hidden/style-hidden
+          // ones), a password's value is never shown, and
+          // checkbox/radio/submit/file get their own shapes
+          // via the Input level subtype (see gist_types).
+          type_off := p_off
+          p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"type", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+          type_len := attr_len_slot[0]
+          style_off := p_off
+          p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"style", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+          style_len := attr_len_slot[0]
+          is_hidden := pool_eq_ci(pool, type_off, type_len, "hidden")
+            || has_attr(html, tag_pos, tag_end, "hidden")
+            || pool_contains_ci_nospace(pool, style_off, style_len, "display:none")
+            || pool_contains_ci_nospace(pool, style_off, style_len, "visibility:hidden")
+          if !is_hidden && n_cnt < max_nodes {
+            subtype := 0
+            if pool_eq_ci(pool, type_off, type_len, "password") { subtype = 1 }
+            else if pool_eq_ci(pool, type_off, type_len, "checkbox") { subtype = 2 }
+            else if pool_eq_ci(pool, type_off, type_len, "radio") { subtype = 3 }
+            else if pool_eq_ci(pool, type_off, type_len, "submit")
+              || pool_eq_ci(pool, type_off, type_len, "button")
+              || pool_eq_ci(pool, type_off, type_len, "reset")
+              || pool_eq_ci(pool, type_off, type_len, "image") { subtype = 4 }
+            else if pool_eq_ci(pool, type_off, type_len, "file") { subtype = 5 }
+            if (subtype == 2 || subtype == 3)
+              && has_attr(html, tag_pos, tag_end, "checked") {
+              subtype += 100
+            }
             name_off := p_off
             p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"name", pool:pool, pool_off:p_off, out_len:attr_len_slot})
             name_len := attr_len_slot[0]
             ph_off := p_off
             p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"placeholder", pool:pool, pool_off:p_off, out_len:attr_len_slot})
             ph_len := attr_len_slot[0]
-            if ph_len == 0 {
-              // Submit buttons etc: value=/aria-label is the label.
-              ph_off = p_off
-              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"value", pool:pool, pool_off:p_off, out_len:attr_len_slot})
-              ph_len = attr_len_slot[0]
+            val_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"value", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            val_len := attr_len_slot[0]
+            lbl_off := p_off
+            p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"aria-label", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+            lbl_len := attr_len_slot[0]
+            if lbl_len == 0 {
+              lbl_off = p_off
+              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"title", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              lbl_len = attr_len_slot[0]
             }
-            if ph_len == 0 {
-              ph_off = p_off
-              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"aria-label", pool:pool, pool_off:p_off, out_len:attr_len_slot})
-              ph_len = attr_len_slot[0]
+            if lbl_len == 0 {
+              lbl_off = p_off
+              p_off = extract_attr_to_pool(AttrArgs{html:html, tag_start:tag_pos, tag_end:tag_end, attr_name:"alt", pool:pool, pool_off:p_off, out_len:attr_len_slot})
+              lbl_len = attr_len_slot[0]
+            }
+            disp_off := ph_off
+            disp_len := ph_len
+            base_sub := subtype
+            if base_sub >= 100 { base_sub -= 100 }
+            if base_sub == 1 {
+              // Password: placeholder or stars, never value.
+              if disp_len == 0 {
+                disp_off = p_off
+                stars := "********"
+                for k in 0..len(stars) { pool[p_off] = stars[k]; p_off += 1 }
+                disp_len = len(stars)
+              }
+            } else if base_sub == 2 || base_sub == 3 {
+              disp_off = lbl_off
+              disp_len = lbl_len
+              if disp_len == 0 && val_len > 0
+                && !pool_eq_ci(pool, val_off, val_len, "on") {
+                disp_off = val_off
+                disp_len = val_len
+              }
+              if disp_len == 0 { disp_off = name_off; disp_len = name_len }
+            } else if base_sub == 4 {
+              disp_off = val_off
+              disp_len = val_len
+              if disp_len == 0 { disp_off = lbl_off; disp_len = lbl_len }
+              if disp_len == 0 {
+                disp_off = p_off
+                deflt := "Submit"
+                if pool_eq_ci(pool, type_off, type_len, "reset") { deflt = "Reset" }
+                if pool_eq_ci(pool, type_off, type_len, "button") { deflt = "Button" }
+                for k in 0..len(deflt) { pool[p_off] = deflt[k]; p_off += 1 }
+                disp_len = len(deflt)
+              }
+            } else if base_sub == 5 {
+              if disp_len == 0 { disp_off = lbl_off; disp_len = lbl_len }
+              if disp_len == 0 { disp_off = name_off; disp_len = name_len }
+            } else {
+              if disp_len == 0 { disp_off = val_off; disp_len = val_len }
+              if disp_len == 0 { disp_off = lbl_off; disp_len = lbl_len }
             }
             nodes[n_cnt] = GistNode {
-              kind: NodeKind.Input, text_off: ph_off, text_len: ph_len,
+              kind: NodeKind.Input, text_off: disp_off, text_len: disp_len,
               target_off: name_off, target_len: name_len, form_id: cur_form_id,
-              level: 0, aux_off: 0, aux_len: 0, img_w: 0, img_h: 0,
+              level: subtype, aux_off: lbl_off, aux_len: lbl_len,
+              img_w: 0, img_h: 0,
             }
             n_cnt += 1
           }
         } else if match_tag_name(html, tag_pos, "button") {
+          heading_ctx = 0
           cur_kind = NodeKind.Button
           cur_target_off = active_form_action_off
           cur_target_len = active_form_action_len
@@ -1165,6 +2235,7 @@ fn parse_gist(html: []u8) -> GistDoc {
           || match_tag_name(html, tag_pos, "figcaption") || match_tag_name(html, tag_pos, "caption")
           || match_tag_name(html, tag_pos, "dt") || match_tag_name(html, tag_pos, "dd")
           || match_tag_name(html, tag_pos, "summary") || match_tag_name(html, tag_pos, "address") {
+          heading_ctx = 0
           if quote_depth > 0 {
             cur_kind = NodeKind.Quote
           } else {
@@ -1179,10 +2250,65 @@ fn parse_gist(html: []u8) -> GistDoc {
       }
 
       i = tag_end + 1
+    } else if in_textarea {
+      // Literal field value: entities decoded, newlines kept,
+      // the newline right after <textarea> is not part of it.
+      if c == 38 {
+        ent := entity_at(html, i)
+        if ent >= 0 {
+          pool[p_off] = u8(ent - (ent / 256) * 256)
+          p_off += 1
+          i += ent / 256
+        } else {
+          pool[p_off] = 38
+          p_off += 1
+          i += 1
+        }
+      } else if c == 13 {
+        i += 1
+      } else if c == 10 && p_off == ta_start {
+        i += 1
+      } else {
+        pool[p_off] = c
+        p_off += 1
+        i += 1
+      }
+    } else if sel.active {
+      // Option text only; whitespace between options is noise.
+      if sel.opt_open {
+        if is_space(c) {
+          if p_off > sel.opt_start && pool[p_off - 1] != 32 {
+            pool[p_off] = 32
+            p_off += 1
+          }
+          i += 1
+        } else if c == 38 {
+          ent := entity_at(html, i)
+          if ent >= 0 {
+            pool[p_off] = u8(ent - (ent / 256) * 256)
+            p_off += 1
+            i += ent / 256
+          } else {
+            pool[p_off] = 38
+            p_off += 1
+            i += 1
+          }
+        } else {
+          pool[p_off] = c
+          p_off += 1
+          i += 1
+        }
+      } else {
+        i += 1
+      }
     } else {
       if skip_depth == 0 {
         if !in_block {
-          if quote_depth > 0 {
+          if heading_ctx > 0 {
+            // Text after a linked fragment is still heading.
+            cur_kind = NodeKind.Heading
+            cur_level = heading_ctx
+          } else if quote_depth > 0 {
             cur_kind = NodeKind.Quote
           } else {
             cur_kind = NodeKind.Paragraph
@@ -1217,6 +2343,49 @@ fn parse_gist(html: []u8) -> GistDoc {
         i += 1
       }
     }
+  }
+
+  // Unclosed select/textarea at EOF still render their field.
+  if sel.active && n_cnt < max_nodes {
+    sel.p_off = p_off
+    sel = sel_finish_option(sel, pool)
+    p_off = sel.p_off
+    disp_off := sel.chosen_off
+    disp_len := sel.chosen_len
+    if disp_len == 0 { disp_off = sel.first_off; disp_len = sel.first_len }
+    nodes[n_cnt] = GistNode {
+      kind: NodeKind.Input, text_off: disp_off, text_len: disp_len,
+      target_off: sel.name_off, target_len: sel.name_len,
+      form_id: cur_form_id, level: 6,
+      aux_off: sel.label_off, aux_len: sel.label_len,
+      img_w: sel.count, img_h: 0,
+    }
+    n_cnt += 1
+    sel.active = false
+  }
+  if in_textarea && n_cnt < max_nodes {
+    blank_ta := true
+    for k in ta_start..p_off {
+      if pool[k] != 32 && pool[k] != 10 && pool[k] != 13 && pool[k] != 9 {
+        blank_ta = false
+      }
+    }
+    lvl_ta := 7
+    disp_off := ta_start
+    disp_len := p_off - ta_start
+    if blank_ta {
+      lvl_ta = 17
+      disp_off = ta_ph_off
+      disp_len = ta_ph_len
+    }
+    nodes[n_cnt] = GistNode {
+      kind: NodeKind.Input, text_off: disp_off, text_len: disp_len,
+      target_off: ta_name_off, target_len: ta_name_len,
+      form_id: cur_form_id, level: lvl_ta,
+      aux_off: ta_ph_off, aux_len: ta_ph_len, img_w: 0, img_h: 0,
+    }
+    n_cnt += 1
+    in_textarea = false
   }
 
   if in_block && n_cnt < max_nodes && (p_off > block_start || is_link_kind(cur_kind)) {
