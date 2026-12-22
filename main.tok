@@ -13,6 +13,8 @@ extern fn wl_host_poll_event(out_ev: []i64) -> i64
 extern fn wl_host_shutdown() -> i64
 
 extern fn gist_http_fetch(url: []u8, post_body: []u8, out_buf: []u8) -> i64
+extern fn gist_http_set_timeout(seconds: i64) -> i64
+extern fn gist_now_ms() -> i64
 extern fn gist_decode_image(data: []u8, out: []u8, max_w: i64) -> i64
 
 fn fetch_page(url_buf: []u8, url_len: i64, post_body: []u8) -> ![]u8 !io {
@@ -209,6 +211,12 @@ fn str_eq(a: []u8, b: []u8) -> bool {
 // painted copy is small whatever the source size. Alt-text
 // placeholder only on fetch/decode failure (marked -2, no retry).
 fn fetch_images(doc: GistDoc, base: []u8, base_len: i64, start: i64) !io {
+  // Time budget per call: fetching blocks the UI loop (and the
+  // Wayland ping/pong), so start no new fetch after ~1.2s and
+  // cap each image at 2s. Leftovers stay -1; the idle loop and
+  // scroll fetch the next chunk. Worst single block ~3.2s.
+  gist_http_set_timeout(2)
+  deadline := gist_now_ms() + 1200
   path_off := 0
   for k in 0..doc.node_count {
     if doc.img_path_off[k] >= 0 && doc.img_path_off[k] + doc.img_path_len[k] > path_off {
@@ -254,6 +262,10 @@ fn fetch_images(doc: GistDoc, base: []u8, base_len: i64, start: i64) !io {
     if url_undecodable(url, 0, len(url)) {
       doc.img_path_off[idx] = -2
       continue
+    }
+    if gist_now_ms() > deadline {
+      gist_http_set_timeout(15)
+      ret
     }
     empty := alloc(u8, 1)
     res := fetch_capped(FetchArgs{url_buf:url, url_len:len(url), post_body:sub(empty, 0, 0), cap:4194304})
@@ -321,6 +333,32 @@ fn fetch_images(doc: GistDoc, base: []u8, base_len: i64, start: i64) !io {
       }
     }
   }
+  gist_http_set_timeout(15)
+}
+
+// Any unfetched image in the scroll window? Drives idle chunks.
+fn images_pending(doc: GistDoc, start: i64) -> bool {
+  end := start + 48
+  if end > doc.node_count { end = doc.node_count }
+  for idx in start..end {
+    if doc.img_path_off[idx] == -1 {
+      match doc.nodes[idx].kind {
+        Image => { ret true }
+        Media => { ret true }
+        Heading => {}
+        Paragraph => {}
+        Code => {}
+        Link => {}
+        Input => {}
+        Button => {}
+        ListItem => {}
+        Quote => {}
+        Rule => {}
+        TableRow => {}
+      }
+    }
+  }
+  ret false
 }
 
 fn main() !io {
@@ -471,9 +509,17 @@ fn main() !io {
 
       // Compile .tui & paint RGBA via tokui.tok (adjust to exact tu_* wrapper)
       if tu_compile_and_paint(tui_src, st.win_w, st.win_h, pixels) == 0 {
-        wl_host_present(pixels, st.win_w, st.win_h)
+        if wl_host_present(pixels, st.win_w, st.win_h) != 0 {
+          // Size mismatch (resize race): frame dropped, keep
+          // redraw queued; poll pacing + the resize event sync
+          // sizes instead of leaving a stale frame up.
+          st.needs_redraw = true
+        } else {
+          st.needs_redraw = false
+        }
+      } else {
+        st.needs_redraw = false
       }
-      st.needs_redraw = false
       if st.needs_nav { st.loading_shown = true }
     }
 
@@ -580,6 +626,12 @@ fn main() !io {
           st.needs_redraw = true
         }
       }
+    } else if !st.needs_nav && images_pending(active_doc, st.scroll_idx) {
+      // Idle: fetch the next budgeted image chunk, then repaint.
+      // Polls between chunks keep input + ping/pong live.
+      eb4 := eff_base(st)
+      fetch_images(active_doc, eb4, len(eb4), st.scroll_idx)
+      st.needs_redraw = true
     }
   }
 
@@ -593,6 +645,10 @@ fn tu_compile_and_paint(src:[]u8, w:i64, h:i64, pixels:[]u8) -> i64 !io {
   for y < h {
     rows := tu_rgba_rows(y, h - y)
     if len(rows) == 0 { ret 4 }
+    // Partial row would advance y by 0 and spin forever; rows
+    // past h would write past the frame. Error visibly instead.
+    if len(rows) % (w * 4) != 0 { ret 5 }
+    if y + len(rows) / (w * 4) > h { ret 5 }
     for i in 0..len(rows) { pixels[y * w * 4 + i] = rows[i] }
     y += len(rows) / (w * 4)
   }

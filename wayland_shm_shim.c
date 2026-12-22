@@ -1,5 +1,7 @@
 // wayland_shm_shim.c
 #define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -238,38 +240,79 @@ static void registry_global(void *d, struct wl_registry *reg, uint32_t id, const
 static void registry_remove(void *d, struct wl_registry *reg, uint32_t id) {}
 static const struct wl_registry_listener reg_listener = { .global = registry_global, .global_remove = registry_remove };
 
+// Pump the Wayland socket: dispatch queued events, flush, wait up
+// to timeout_ms for socket activity, READ events, dispatch again.
+// dispatch_pending alone never reads the display fd, so without
+// this the compositor's ping is never ponged and it greys the
+// window out as unresponsive (Erin's freeze, 2026-12-21).
+// Returns -1 on connection loss / fatal error.
+static int pump_display(int timeout_ms) {
+    if (!display) return -1;
+    while (wl_display_prepare_read(display) != 0) {
+        if (wl_display_dispatch_pending(display) < 0) return -1;
+    }
+    int want_write = 0;
+    while (wl_display_flush(display) < 0) {
+        if (errno == EAGAIN) { want_write = 1; break; }
+        if (errno != EINTR) { wl_display_cancel_read(display); return -1; }
+    }
+    struct pollfd pfd = {
+        .fd = wl_display_get_fd(display),
+        .events = (short)(POLLIN | (want_write ? POLLOUT : 0)),
+    };
+    int r;
+    do { r = poll(&pfd, 1, timeout_ms); } while (r < 0 && errno == EINTR);
+    if (r > 0 && (pfd.revents & POLLIN)) {
+        if (wl_display_read_events(display) < 0) return -1;
+    } else {
+        wl_display_cancel_read(display);
+        if (r < 0) return -1;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+    }
+    if (want_write) wl_display_flush(display); // best effort; next pump retries
+    if (wl_display_dispatch_pending(display) < 0) return -1;
+    return 0;
+}
+
 // --- Public Tok ABI ---
 int64_t wl_host_init(int64_t w, int64_t h) {
     win_w = (int)w; win_h = (int)h;
     xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!xkb_ctx) return -1;
     display = wl_display_connect(NULL);
     if (!display) return -1;
 
     struct wl_registry *reg = wl_display_get_registry(display);
     wl_registry_add_listener(reg, &reg_listener, NULL);
-    wl_display_roundtrip(display);
+    if (wl_display_roundtrip(display) < 0) return -1;
+    if (!compositor || !shm || !wm_base) return -1;
 
     surface = wl_compositor_create_surface(compositor);
+    if (!surface) return -1;
     xdg_surface = xdg_wm_base_get_xdg_surface(wm_base, surface);
+    if (!xdg_surface) return -1;
     xdg_surface_add_listener(xdg_surface, &xdg_surf_listener, NULL);
     xdg_toplevel = xdg_surface_get_toplevel(xdg_surface);
+    if (!xdg_toplevel) return -1;
     xdg_toplevel_add_listener(xdg_toplevel, &toplevel_listener, NULL);
     xdg_toplevel_set_title(xdg_toplevel, "Tok Gist Browser");
 
     wl_surface_commit(surface);
-    while (!configured) wl_display_dispatch(display);
+    // ~5s configure deadline: a compositor that never configures
+    // must produce a visible error, not a silent hang.
+    for (int i = 0; !configured && i < 500; i++) {
+        if (pump_display(10) < 0) return -1;
+    }
+    if (!configured) return -1;
     return 0;
 }
 
 int64_t wl_host_poll_event_raw(int64_t *out_type, int64_t *out_a, int64_t *out_b) {
-    wl_display_dispatch_pending(display);
-    wl_display_flush(display);
-    if (ev_head == ev_tail) {
-        // Non-blocking: main loop must paint its Loading frame
-        // before a fetch blocks it, so never park in dispatch.
-        usleep(16000);
-        wl_display_dispatch_pending(display);
-        wl_display_flush(display);
+    // Never park indefinitely (main loop must paint its Loading
+    // frame before a fetch), but always read the socket so input
+    // arrives and ping gets its pong.
+    if (pump_display(ev_head == ev_tail ? 16 : 0) < 0 && ev_head == ev_tail) {
+        push_ev(EV_QUIT, 0, 0); // connection lost: exit visibly, never freeze
     }
     if (ev_head == ev_tail) {
         *out_type = EV_NONE;
@@ -283,9 +326,11 @@ int64_t wl_host_poll_event_raw(int64_t *out_type, int64_t *out_a, int64_t *out_b
     return 1;
 }
 
-// Swizzles tokui RGBA8888 (R,G,B,A bytes) -> Wayland ARGB8888 (0xAARRGGBB) and commits
-void wl_host_present_rgba(const uint8_t *rgba, int64_t w, int64_t h) {
-    if (!shm_pixels || !shm_buffer || w != win_w || h != win_h) return;
+// Swizzles tokui RGBA8888 (R,G,B,A bytes) -> Wayland ARGB8888 (0xAARRGGBB) and commits.
+// Returns -1 on size mismatch so Tok re-queues a redraw instead of
+// leaving a stale frame up after a resize race.
+int64_t wl_host_present_rgba(const uint8_t *rgba, int64_t w, int64_t h) {
+    if (!shm_pixels || !shm_buffer || w != win_w || h != win_h) return -1;
     int64_t count = w * h;
     for (int64_t i = 0; i < count; i++) {
         uint32_t r = rgba[i * 4 + 0];
@@ -298,6 +343,7 @@ void wl_host_present_rgba(const uint8_t *rgba, int64_t w, int64_t h) {
   wl_surface_damage_buffer(surface, 0, 0, (int32_t)w, (int32_t)h);
   wl_surface_commit(surface);
   wl_display_flush(display);
+  return 0;
 }
 int64_t wl_host_poll_event(int64_t *ev, int64_t len) {
   if (!ev || len < 3) return 0;
@@ -305,8 +351,7 @@ int64_t wl_host_poll_event(int64_t *ev, int64_t len) {
 }
 int64_t wl_host_present(const uint8_t *rgba, int64_t len, int64_t w, int64_t h) {
   (void)len;
-  wl_host_present_rgba(rgba, w, h);
-  return 0;
+  return wl_host_present_rgba(rgba, w, h);
 }
 int64_t wl_host_shutdown(void) {
   if (display) {

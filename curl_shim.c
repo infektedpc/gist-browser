@@ -3,6 +3,27 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
+
+// Per-fetch timeout, settable from Tok (a 7th fetch arg would
+// break Tok's 6-register budget). Page fetches use the 15s
+// default; image windows set a short timeout + time budget so
+// a media-heavy page cannot freeze the UI (and starve the
+// Wayland ping/pong) for minutes.
+static long gist_timeout_s = 15;
+int64_t gist_http_set_timeout(int64_t seconds) {
+    if (seconds < 1) seconds = 1;
+    if (seconds > 60) seconds = 60;
+    gist_timeout_s = (long)seconds;
+    return gist_timeout_s;
+}
+
+// Monotonic milliseconds for Tok-side fetch budgets.
+int64_t gist_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 typedef struct {
     uint8_t *buf;
@@ -77,8 +98,9 @@ int64_t gist_http_fetch_raw(
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 
     // Sensible timeouts so a stalled host never freezes the UI loop
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+    long connect_s = gist_timeout_s < 8 ? gist_timeout_s : 8;
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, connect_s);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, gist_timeout_s);
 
     // Lightweight user agent
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "TokGistBrowser/0.1 (Linux)");
