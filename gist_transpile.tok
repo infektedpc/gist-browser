@@ -128,10 +128,21 @@ fn text_lines(text_len: i64, text_w_px: i64, char_px: i64) -> i64 {
   ret lines
 }
 
+// Grouping indent in px: 24 per level, capped at 4 so a
+// deeply nested group still leaves a readable measure.
+fn indent_px(indent: i64) -> i64 {
+  n := indent
+  if n > 4 { n = 4 }
+  if n < 0 { n = 0 }
+  ret n * 24
+}
+
 // Estimated painted height of one block. Used to cap how many
 // blocks are emitted so the column never shrinks rows into overlap.
 fn block_est_h(doc: GistDoc, idx: i64, text_w_px: i64) -> i64 {
   node := doc.nodes[idx]
+  text_w_px = text_w_px - indent_px(node.indent)
+  if text_w_px < 120 { text_w_px = 120 }
   tlen := trimmed_len(doc.text_pool, node.text_off, node.text_len)
   match node.kind {
     Heading => {
@@ -141,18 +152,38 @@ fn block_est_h(doc: GistDoc, idx: i64, text_w_px: i64) -> i64 {
       ret text_lines(tlen, text_w_px, 12) * 20 + 16
     }
     Input => {
-      if node.level == 7 || node.level == 17 {
+      base := node.level - (node.level / 100) * 100
+      if base == 7 || base == 17 {
         ret text_lines(tlen, text_w_px - 24, 12) * 18 + 40
       }
-      if node.level == 2 || node.level == 3
-        || node.level == 102 || node.level == 103 {
+      if base == 2 || base == 3 {
         ret text_lines(tlen + 4, text_w_px, 12) * 20 + 14
       }
       ret 52
     }
     Button => { ret 52 }
     Code => { ret text_lines(tlen, text_w_px - 24, 12) * 20 + 36 }
-    Paragraph => { ret text_lines(tlen, text_w_px, 12) * 20 + 12 }
+    Paragraph => {
+      // Summary line carries a "> " / "v " marker and, when
+      // collapsed in the source, a " (collapsed)" suffix.
+      if (node.level / 4) - (node.level / 8) * 2 == 1 {
+        ret text_lines(tlen + 14, text_w_px, 12) * 20 + 16
+      }
+      // Popover/until-found/inert marker (512/513/514):
+      // text already says it in words.
+      if (node.level / 512) - (node.level / 1024) * 2 == 1 {
+        ret text_lines(tlen, text_w_px, 12) * 20 + 16
+      }
+      // Dialog marker: "Dialog: " prefix, " (closed)" suffix.
+      if (node.level / 16) - (node.level / 32) * 2 == 1 {
+        ret text_lines(tlen + 17, text_w_px, 12) * 20 + 16
+      }
+      // <dd> definition: indented under its <dt> term.
+      if (node.level / 64) - (node.level / 128) * 2 == 1 {
+        ret text_lines(tlen, text_w_px - 36, 12) * 20 + 10
+      }
+      ret text_lines(tlen, text_w_px, 12) * 20 + 12
+    }
     Link => {
       // Linked heading keeps heading height (level 1..6).
       if node.level == 1 || node.level == 2 {
@@ -161,9 +192,33 @@ fn block_est_h(doc: GistDoc, idx: i64, text_w_px: i64) -> i64 {
       if node.level >= 3 && node.level <= 6 {
         ret text_lines(tlen, text_w_px, 12) * 20 + 16
       }
-      ret text_lines(tlen + 2, text_w_px, 12) * 20 + 14
+      if node.level >= 7 {
+        // Card body/meta/bold wraps like a paragraph.
+        ret text_lines(tlen, text_w_px - 24, 12) * 20 + 12
+      }
+      ret text_lines(tlen + 30, text_w_px, 12) * 20 + 14
     }
-    ListItem => { ret text_lines(tlen, text_w_px - 40, 12) * 20 + 10 }
+    ListItem => {
+      // Wide markers (1000. / -12. / viii.) widen the
+      // marker column; the text measure shrinks by the
+      // same amount so the height estimate stays honest.
+      mbuf := alloc(u8, 24)
+      mkind := node.img_h
+      mval := node.img_w
+      if mkind == 0 {
+        lnum := node.level
+          - (node.level / 1000) * 1000
+        if lnum > 0 {
+          mkind = 1
+          mval = lnum
+        }
+      }
+      mlen := list_marker_to_buf(mbuf, 0, mval, mkind)
+      mw := 30
+      if mlen > 3 { mw = mlen * 8 + 6 }
+      ret text_lines(tlen, text_w_px - mw - 10, 12)
+        * 20 + 10
+    }
     Quote => { ret text_lines(tlen, text_w_px - 36, 12) * 20 + 20 }
     Rule => { ret 25 }
     TableRow => { ret text_lines(tlen, text_w_px, 12) * 20 + 8 }
@@ -172,7 +227,17 @@ fn block_est_h(doc: GistDoc, idx: i64, text_w_px: i64) -> i64 {
         packed := img_disp_size(node, doc.img_disp_w[idx], doc.img_disp_h[idx], text_w_px)
         h := packed - (packed / 10000) * 10000
         cap := 0
-        if tlen > 0 { cap = text_lines(tlen, text_w_px, 12) * 18 + 6 }
+        cap_len := tlen
+        // A judged image source adds a caption label
+        // (page unknown here; https assumed for the
+        // http-image case, the rest is page-independent).
+        if image_src_judgment(doc, node,
+          "https://example.com") > 0 {
+          cap_len += 64
+        }
+        if cap_len > 0 {
+          cap = text_lines(cap_len, text_w_px, 12) * 18 + 6
+        }
         ret h + cap + 14
       }
       ret 64
@@ -189,6 +254,2773 @@ fn block_est_h(doc: GistDoc, idx: i64, text_w_px: i64) -> i64 {
   ret 26
 }
 
+// Case-insensitive pool-slice prefix / containment, for
+// non-web link trust labels.
+fn pool_starts_ci_t(pool: []u8, off: i64, count: i64, prefix: []u8) -> bool {
+  if count < len(prefix) { ret false }
+  for i in 0..len(prefix) {
+    c := pool[off + i]
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c != prefix[i] { ret false }
+  }
+  ret true
+}
+fn pool_contains_slice_t(pool: []u8, off: i64, count: i64,
+  noff: i64, ncount: i64) -> bool {
+  if ncount == 0 { ret true }
+  for i in 0..count - ncount + 1 {
+    ok := true
+    for j in 0..ncount {
+      if pool[off + i + j] != pool[noff + j] { ok = false }
+    }
+    if ok { ret true }
+  }
+  ret false
+}
+// Scheme colon of a link target, judged the way browsers
+// read URLs: leading C0/space skipped, tab/CR/LF inside the
+// scheme ignored ("java<TAB>script:" is a script link).
+// -1 when a '/', '\', '?' or '#' comes first (relative or
+// fragment), or the scheme is malformed.
+fn trust_scheme_colon(pool: []u8, off: i64, count: i64) -> i64 {
+  i := 0
+  for i < count && pool[off + i] <= 32 { i += 1 }
+  if i >= count { ret -1 }
+  c0 := pool[off + i]
+  if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) { ret -1 }
+  for i < count {
+    c := pool[off + i]
+    if c == 58 { ret i }
+    if c <= 32 { i += 1; continue }
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+      || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46 {
+      i += 1
+      continue
+    }
+    ret -1
+  }
+  ret -1
+}
+fn trust_scheme_eq(pool: []u8, off: i64, colon: i64, name: []u8) -> bool {
+  j := 0
+  for i in 0..colon {
+    c := pool[off + i]
+    if c <= 32 { continue }
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if j >= len(name) || c != name[j] { ret false }
+    j += 1
+  }
+  ret j == len(name)
+}
+fn trust_hex(c: u8) -> i64 {
+  if c >= 48 && c <= 57 { ret i64(c - 48) }
+  if c >= 97 && c <= 102 { ret i64(c - 87) }
+  if c >= 65 && c <= 70 { ret i64(c - 55) }
+  ret -1
+}
+fn trust_contains(pool: []u8, off: i64, count: i64, needle: []u8) -> bool {
+  if len(needle) == 0 { ret true }
+  for i in 0..count - len(needle) + 1 {
+    ok := true
+    for j in 0..len(needle) {
+      if pool[off + i + j] != needle[j] { ok = false }
+    }
+    if ok { ret true }
+  }
+  ret false
+}
+// Host a web link really goes to (lowercased, port and
+// trailing dot stripped, userinfo skipped), or "" for a
+// relative/fragment target. Backslash authorities count.
+fn trust_host(pool: []u8, off: i64, count: i64, colon: i64) -> []u8 {
+  i := 0
+  for i < count && pool[off + i] <= 32 { i += 1 }
+  auth := -1
+  if colon > 0 {
+    j := colon + 1
+    for j < count && (pool[off + j] == 9 || pool[off + j] == 10 || pool[off + j] == 13) { j += 1 }
+    if j + 1 < count
+      && (pool[off + j] == 47 || pool[off + j] == 92)
+      && (pool[off + j + 1] == 47 || pool[off + j + 1] == 92) {
+      auth = j + 2
+    }
+  } else if i + 1 < count
+    && (pool[off + i] == 47 || pool[off + i] == 92)
+    && (pool[off + i + 1] == 47 || pool[off + i + 1] == 92) {
+    auth = i + 2
+  }
+  if auth < 0 || auth >= count { ret "" }
+  auth_end := auth
+  for auth_end < count {
+    c := pool[off + auth_end]
+    if c == 47 || c == 92 || c == 63 || c == 35 { break }
+    auth_end += 1
+  }
+  host := auth
+  for k in auth..auth_end {
+    if pool[off + k] == 64 { host = k + 1 }
+  }
+  host_end := auth_end
+  if host < auth_end && pool[off + host] == 91 {
+    for k in host..auth_end {
+      if pool[off + k] == 93 { host_end = k + 1; break }
+    }
+  } else {
+    for k in host..auth_end {
+      if pool[off + k] == 58 { host_end = k; break }
+    }
+  }
+  for host_end > host && pool[off + host_end - 1] == 46 { host_end -= 1 }
+  if host_end <= host { ret "" }
+  out := alloc(u8, host_end - host)
+  for k in host..host_end {
+    c := pool[off + k]
+    if c >= 65 && c <= 90 { c = c + 32 }
+    out[k - host] = c
+  }
+  ret sub(out, 0, host_end - host)
+}
+fn trust_has_userinfo(pool: []u8, off: i64, count: i64, colon: i64) -> bool {
+  host := trust_host(pool, off, count, colon)
+  if len(host) == 0 { ret false }
+  // An '@' before the first path slash means userinfo.
+  i := 0
+  for i < count && pool[off + i] <= 32 { i += 1 }
+  for k in i..count {
+    c := pool[off + k]
+    if c == 47 || c == 92 {
+      // Skip the authority slashes themselves.
+      if k > i + 1 && pool[off + k - 1] != 58
+        && pool[off + k - 1] != 47 && pool[off + k - 1] != 92 {
+        ret false
+      }
+      continue
+    }
+    if c == 63 || c == 35 { ret false }
+    if c == 64 && k > i { ret true }
+  }
+  ret false
+}
+fn trust_tld_known(tld: []u8) -> bool {
+  if len(tld) == 2 { ret true }
+  names := "com org net edu gov mil int info biz name pro mobi asia cat coop jobs museum travel aero post geo kid kids xxx"
+  // Whole-word scan of the list above.
+  i := 0
+  for i < len(names) {
+    j := i
+    for j < len(names) && names[j] != 32 { j += 1 }
+    if j - i == len(tld) {
+      same := true
+      for k in 0..len(tld) {
+        c := tld[k]
+        if c >= 65 && c <= 90 { c = c + 32 }
+        if c != names[i + k] { same = false }
+      }
+      if same { ret true }
+    }
+    i = j + 1
+  }
+  ret false
+}
+// First domain-looking token in the link text ("bank.com",
+// "www.bank.com/login"), lowercased, or "". File names
+// (report.pdf) and version numbers are not domains here:
+// the final label must be a known TLD or two letters.
+fn trust_text_host(pool: []u8, off: i64, count: i64) -> []u8 {
+  i := 0
+  for i < count {
+    c := pool[off + i]
+    is_alnum := (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+    if !is_alnum { i += 1; continue }
+    if i > 0 {
+      prev := pool[off + i - 1]
+      prev_dom := (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122)
+        || (prev >= 48 && prev <= 57) || prev == 45 || prev == 46 || prev == 64
+      if prev_dom { i += 1; continue }
+    }
+    j := i
+    for j < count {
+      d := pool[off + j]
+      if (d >= 65 && d <= 90) || (d >= 97 && d <= 122)
+        || (d >= 48 && d <= 57) || d == 45 || d == 46 {
+        j += 1
+      } else { break }
+    }
+    end := j
+    for end > i && (pool[off + end - 1] == 46 || pool[off + end - 1] == 45) { end -= 1 }
+    dot := -1
+    dots := 0
+    for k in i..end {
+      if pool[off + k] == 46 { dot = k; dots += 1 }
+    }
+    if dot > i {
+      // Dotted-quad IP text is a host claim too.
+      if dots == 3 {
+        ip_ok := true
+        label_len := 0
+        for k in i..end {
+          d := pool[off + k]
+          if d == 46 {
+            if label_len == 0 || label_len > 3 { ip_ok = false }
+            label_len = 0
+          } else if d >= 48 && d <= 57 {
+            label_len += 1
+          } else { ip_ok = false }
+        }
+        if label_len == 0 || label_len > 3 { ip_ok = false }
+        if ip_ok {
+          out_ip := alloc(u8, end - i)
+          for k in i..end { out_ip[k - i] = pool[off + k] }
+          ret sub(out_ip, 0, end - i)
+        }
+      }
+      if end - dot - 1 < 2 { i = j; continue }
+      tld := sub(pool, off + dot + 1, off + end)
+      alpha := true
+      for k in 0..len(tld) {
+        if !((tld[k] >= 65 && tld[k] <= 90) || (tld[k] >= 97 && tld[k] <= 122)) { alpha = false }
+      }
+      if alpha && trust_tld_known(tld) {
+        out := alloc(u8, end - i)
+        for k in i..end {
+          d := pool[off + k]
+          if d >= 65 && d <= 90 { d = d + 32 }
+          out[k - i] = d
+        }
+        ret sub(out, 0, end - i)
+      }
+    }
+    i = j
+  }
+  ret ""
+}
+fn trust_hosts_match(a: []u8, b: []u8) -> bool {
+  if len(a) == len(b) {
+    same := true
+    for k in 0..len(a) { if a[k] != b[k] { same = false } }
+    ret same
+  }
+  // Only www.bank.com vs bank.com (either direction) is
+  // a match; login.bank.com text going to bank.com (or
+  // the reverse) still says where it really goes.
+  long := a
+  short := b
+  if len(b) > len(a) { long = b; short = a }
+  base := len(long) - len(short)
+  if base != 4 { ret false }
+  if long[0] != 119 || long[1] != 119 || long[2] != 119 || long[3] != 46 { ret false }
+  for k in 0..len(short) {
+    if long[base + k] != short[k] { ret false }
+  }
+  ret true
+}
+
+// A mailto/tel/sms link shows its address (clicking cannot
+// follow it, so the essence is the address itself); a
+// script or other non-web link is labelled not-followed
+// instead of masquerading as a web link; a web link whose
+// text names a different host, or that hides behind
+// userinfo, says where it really goes.
+struct TrustArgs { buf: []u8, pos: i64, doc: GistDoc, node: GistNode, page_url: []u8 }
+
+fn trust_flag(flags: i64, bit: i64) -> bool {
+  ret (flags / bit) - (flags / (bit * 2)) * 2 == 1
+}
+fn trust_page_host(page_url: []u8) -> []u8 {
+  ret trust_host(page_url, 0, len(page_url),
+    trust_scheme_colon(page_url, 0, len(page_url)))
+}
+// Host a target really goes to: its own authority, or
+// for a relative target the <base> host when the page
+// declared an absolute one, else the page host.
+struct HostArgs { doc: GistDoc, page_url: []u8, off: i64, count: i64 }
+fn trust_effective_host(a: HostArgs) -> []u8 {
+  pool := a.doc.text_pool
+  colon := trust_scheme_colon(pool, a.off, a.count)
+  host := trust_host(pool, a.off, a.count, colon)
+  if len(host) == 0 && colon < 0 {
+    if a.doc.base_len > 0 {
+      host = trust_host(pool, a.doc.base_off, a.doc.base_len,
+        trust_scheme_colon(pool, a.doc.base_off, a.doc.base_len))
+    }
+    if len(host) == 0 { host = trust_page_host(a.page_url) }
+  }
+  ret host
+}
+fn emit_new_window_link(buf: []u8, pos: i64, flags: i64) -> i64 {
+  // target=_blank/named (or <base target>): a full
+  // browser opens another window; gist has one window
+  // and opens it here, replacing this page.
+  if trust_flag(flags, 1) {
+    ret emit_str(buf, pos,
+      " (new window in a full browser; gist opens it here)")
+  }
+  ret pos
+}
+
+// Form-action trust: the form note shows the action
+// verbatim, but a cross-host, userinfo-hidden, script
+// or non-web action still says so in words -- the
+// reader should not have to parse the URL to notice
+// their password would go elsewhere. Same-host and
+// plain relative actions stay unlabelled.
+struct ActionArgs {
+  buf: []u8, pos: i64, doc: GistDoc,
+  off: i64, count: i64, page_url: []u8,
+}
+fn emit_action_trust(a: ActionArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  pool := a.doc.text_pool
+  off := a.off
+  count := a.count
+  start := 0
+  for start < count && pool[off + start] <= 32 { start += 1 }
+  if start >= count { ret p }
+  if pool[off + start] == 35 { ret p }
+  colon := trust_scheme_colon(pool, off, count)
+  if colon > 0 {
+    if trust_scheme_eq(pool, off, colon, "javascript")
+      || trust_scheme_eq(pool, off, colon, "vbscript") {
+      ret emit_str(buf, p, " (script action, not followed)")
+    }
+    if trust_scheme_eq(pool, off, colon, "mailto") {
+      ret emit_str(buf, p, " (mail action, not followed)")
+    }
+    if !trust_scheme_eq(pool, off, colon, "http")
+      && !trust_scheme_eq(pool, off, colon, "https") {
+      ret emit_str(buf, p, " (not a web action)")
+    }
+    if len(trust_host(pool, off, count, colon)) == 0 {
+      ret emit_str(buf, p, " (not a web action)")
+    }
+  }
+  host := trust_effective_host(HostArgs{doc:a.doc,
+    page_url:a.page_url, off:off, count:count})
+  page_host := trust_page_host(a.page_url)
+  if len(host) > 0
+    && (trust_has_userinfo(pool, off, count, colon)
+      || (len(page_host) > 0 && !trust_hosts_match(host, page_host))
+      || (len(page_host) == 0 && colon >= 0)) {
+    p = emit_str(buf, p, " (goes to ")
+    p = emit_escaped_slice(EmitArgs{buf:buf, pos:p, pool:host,
+      off:0, count:len(host), preserve_nl:false})
+    p = emit_str(buf, p, ")")
+  }
+  p = emit_downgrade_trust(ActionArgs{buf:buf, pos:p, doc:a.doc,
+    off:off, count:count, page_url:a.page_url})
+  p = emit_port_trust(ActionArgs{buf:buf, pos:p, doc:a.doc,
+    off:off, count:count, page_url:a.page_url})
+  p = emit_shortener_trust(ShortArgs{buf:buf, pos:p,
+    host:host, lead:" (link shortener ",
+    tail:"; real destination hidden)"})
+  p = emit_tracking_trust(ActionArgs{buf:buf, pos:p, doc:a.doc,
+    off:off, count:count, page_url:a.page_url})
+  p = emit_redirect_param_trust(ActionArgs{buf:buf, pos:p,
+    doc:a.doc, off:off, count:count, page_url:a.page_url})
+  p = emit_sensitive_param_trust(ActionArgs{buf:buf, pos:p,
+    doc:a.doc, off:off, count:count, page_url:a.page_url})
+  ret p
+}
+
+// Does this form carry a password field? (Input subtype
+// 1 in the level's low hundreds, same form_id.)
+fn form_has_password(doc: GistDoc, form_id: i64) -> bool {
+  if form_id <= 0 { ret false }
+  for idx in 0..doc.node_count {
+    cand := doc.nodes[idx]
+    if cand.form_id == form_id {
+      match cand.kind {
+        Input => {
+          if cand.level - (cand.level / 100) * 100 == 1 {
+            ret true
+          }
+        }
+        Heading => {} Paragraph => {} Code => {}
+        Link => {} Button => {} ListItem => {}
+        Quote => {} Rule => {} TableRow => {}
+        Image => {} Media => {}
+      }
+    }
+  }
+  ret false
+}
+
+// Does this form carry a payment-card field (level
+// +6400, packed by the parser from autocomplete=
+// cc-number/cc-csc/cc-exp)? Judged like a password.
+fn form_has_payment(doc: GistDoc, form_id: i64) -> bool {
+  if form_id <= 0 { ret false }
+  for idx in 0..doc.node_count {
+    cand := doc.nodes[idx]
+    if cand.form_id == form_id
+      && (cand.level / 6400) - (cand.level / 12800) * 2
+        == 1 {
+      match cand.kind {
+        Input => { ret true }
+        Heading => {} Paragraph => {} Code => {}
+        Link => {} Button => {} ListItem => {}
+        Quote => {} Rule => {} TableRow => {}
+        Image => {} Media => {}
+      }
+    }
+  }
+  ret false
+}
+
+// Does this form carry a required field (level +800)?
+// Validation honesty is gated on it: novalidate on a
+// form with nothing to validate changes nothing.
+fn form_has_required(doc: GistDoc, form_id: i64) -> bool {
+  if form_id <= 0 { ret false }
+  for idx in 0..doc.node_count {
+    cand := doc.nodes[idx]
+    if cand.form_id == form_id
+      && (cand.level / 800) - (cand.level / 1600) * 2 == 1 {
+      match cand.kind {
+        Input => { ret true }
+        Heading => {} Paragraph => {} Code => {}
+        Link => {} Button => {} ListItem => {}
+        Quote => {} Rule => {} TableRow => {}
+        Image => {} Media => {}
+      }
+    }
+  }
+  ret false
+}
+
+// Index of the form note for a form_id, or -1 (a form in
+// nav chrome gets no note, but its controls still render).
+fn form_note_idx(doc: GistDoc, form_id: i64) -> i64 {
+  if form_id <= 0 { ret -1 }
+  for idx in 0..doc.node_count {
+    cand := doc.nodes[idx]
+    if cand.form_id == form_id && trust_flag(cand.level, 128) {
+      match cand.kind {
+        Paragraph => { ret idx }
+        Heading => {} Code => {} Link => {} Input => {}
+        Button => {} ListItem => {} Quote => {} Rule => {}
+        TableRow => {} Image => {} Media => {}
+      }
+    }
+  }
+  ret -1
+}
+
+// Would a submission to this action travel unencrypted?
+// An explicit http action, a relative action on an http
+// page, or a relative action re-homed by an http <base>
+// (protocol-relative inherits the page scheme instead).
+fn action_unencrypted(doc: GistDoc, off: i64, count: i64,
+  page_url: []u8) -> bool {
+  pool := doc.text_pool
+  colon := trust_scheme_colon(pool, off, count)
+  if colon > 0 {
+    ret trust_scheme_eq(pool, off, colon, "http")
+  }
+  page_colon := trust_scheme_colon(page_url, 0, len(page_url))
+  if page_colon > 0
+    && trust_scheme_eq(page_url, 0, page_colon, "http") {
+    ret true
+  }
+  if doc.base_len > 0 {
+    base_colon := trust_scheme_colon(pool, doc.base_off,
+      doc.base_len)
+    if base_colon > 0 && trust_scheme_eq(pool,
+      doc.base_off, base_colon, "http") {
+      start := 0
+      for start < count && pool[off + start] <= 32 {
+        start += 1
+      }
+      proto_rel := start + 1 < count
+        && (pool[off + start] == 47 || pool[off + start] == 92)
+        && (pool[off + start + 1] == 47
+          || pool[off + start + 1] == 92)
+      if !proto_rel { ret true }
+    }
+  }
+  ret false
+}
+
+// Form enctype honesty: a POST form whose encoding is
+// not the url-encoded default says how its fields would
+// be packaged -- multipart (file uploads) or plain text
+// (readable name=value lines, password included). A GET
+// form's enctype is inert and the parser packs no flag.
+fn emit_form_enctype_trust(a: TrustArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  node := a.node
+  if trust_flag(node.img_w, 256) {
+    ret emit_str(buf, p,
+      " (fields sent as multipart/form-data in a full browser; gist submits nothing)")
+  }
+  if trust_flag(node.img_w, 512) {
+    said_sensitive := false
+    if form_has_password(a.doc, node.form_id) {
+      p = emit_str(buf, p,
+        " (password field sent as plain text in a full browser; gist submits nothing)")
+      said_sensitive = true
+    }
+    if form_has_payment(a.doc, node.form_id) {
+      p = emit_str(buf, p,
+        " (payment field sent as plain text in a full browser; gist submits nothing)")
+      said_sensitive = true
+    }
+    if said_sensitive { ret p }
+    ret emit_str(buf, p,
+      " (fields sent as plain text in a full browser; gist submits nothing)")
+  }
+  ret p
+}
+
+// Validation honesty: novalidate (form) or
+// formnovalidate (submit) skips the browser's required/
+// format checks -- said only when a required field
+// exists to skip, and never duplicated on a button
+// whose form already skips.
+fn emit_novalidate_trust(a: TrustArgs) -> i64 {
+  if trust_flag(a.node.img_w, 2048)
+    && form_has_required(a.doc, a.node.form_id) {
+    ret emit_str(a.buf, a.pos,
+      " (validation skipped in a full browser; gist submits nothing)")
+  }
+  ret a.pos
+}
+
+// A submit control that reroutes its form
+// (formaction/formtarget/formmethod/formenctype) says
+// where and how it would send, judged like a form
+// action; the form note alone would otherwise describe
+// a different destination, method or encoding. When the
+// form carries a password, the reroute label names the
+// password specifically: a GET reroute puts it in the
+// address, an http reroute sends it unencrypted, and a
+// POST reroute off a GET form rescues it from the
+// address -- each only when this button changes the
+// outcome, never duplicating the form note's warning.
+fn emit_submit_override(a: TrustArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  node := a.node
+  flags := node.img_w
+  if !trust_flag(flags, 4) && !trust_flag(flags, 8)
+    && !trust_flag(flags, 32) && !trust_flag(flags, 64)
+    && !trust_flag(flags, 128) && !trust_flag(flags, 256)
+    && !trust_flag(flags, 512) && !trust_flag(flags, 1024)
+    && !trust_flag(flags, 2048) {
+    ret p
+  }
+  pool := a.doc.text_pool
+  has_pw := form_has_password(a.doc, node.form_id)
+  has_pay := form_has_payment(a.doc, node.form_id)
+  note_idx := form_note_idx(a.doc, node.form_id)
+  // Form's own method: 0 GET (default), 1 POST, 2 dialog.
+  form_method := 0
+  form_off := 0
+  form_len := 0
+  if note_idx >= 0 {
+    note := a.doc.nodes[note_idx]
+    form_off = note.target_off
+    form_len = note.target_len
+    if trust_flag(note.level, 256) { form_method = 2 }
+    else if trust_contains(pool, note.text_off,
+      note.text_len, ", POST") { form_method = 1 }
+  }
+  eff_method := form_method
+  if trust_flag(flags, 32) { eff_method = 0 }
+  else if trust_flag(flags, 64) { eff_method = 1 }
+  else if trust_flag(flags, 128) { eff_method = 2 }
+  eff_off := form_off
+  eff_len := form_len
+  if trust_flag(flags, 4) {
+    eff_off = node.extra_off
+    eff_len = node.extra_len
+  }
+  if trust_flag(flags, 4) {
+    p = emit_str(buf, p, " (sends to ")
+    if trimmed_len(pool, node.extra_off, node.extra_len) > 0 {
+      p = emit_escaped_slice(EmitArgs{buf:buf, pos:p, pool:pool,
+        off:node.extra_off, count:node.extra_len,
+        preserve_nl:false})
+    } else {
+      p = emit_str(buf, p, "this page")
+    }
+    p = emit_str(buf, p, ")")
+    p = emit_action_trust(ActionArgs{buf:buf, pos:p, doc:a.doc,
+      off:node.extra_off, count:node.extra_len,
+      page_url:a.page_url})
+  }
+  if trust_flag(flags, 8) {
+    if trust_flag(flags, 1) {
+      p = emit_str(buf, p,
+        " (would open a new window in a full browser)")
+    } else if trust_flag(flags, 16) {
+      p = emit_str(buf, p, " (same window, unlike the form)")
+    }
+  }
+  if trust_flag(flags, 32) || trust_flag(flags, 64)
+    || trust_flag(flags, 128) {
+    if eff_method == 0 {
+      if has_pw {
+        p = emit_str(buf, p,
+          " (sends as GET: the password field would go in the address in a full browser; gist submits nothing)")
+      }
+      if has_pay {
+        p = emit_str(buf, p,
+          " (sends as GET: the payment field would go in the address in a full browser; gist submits nothing)")
+      }
+      if !has_pw && !has_pay {
+        p = emit_str(buf, p,
+          " (sends as GET: fields would go in the address in a full browser)")
+      }
+    } else if eff_method == 1 {
+      rescued := false
+      if has_pw && form_method == 0
+        && !action_unencrypted(a.doc, eff_off, eff_len,
+          a.page_url) {
+        p = emit_str(buf, p,
+          " (sends as POST: the password field would not go in the address via this button)")
+        rescued = true
+      }
+      if has_pay && form_method == 0
+        && !action_unencrypted(a.doc, eff_off, eff_len,
+          a.page_url) {
+        p = emit_str(buf, p,
+          " (sends as POST: the payment field would not go in the address via this button)")
+        rescued = true
+      }
+      if !rescued {
+        p = emit_str(buf, p, " (sends as POST)")
+      }
+    } else {
+      p = emit_str(buf, p,
+        " (closes the dialog, sends nothing)")
+    }
+  } else if (has_pw || has_pay) && eff_method == 0
+    && trust_flag(flags, 4) {
+    // No method reroute, but this button sends the GET
+    // form (password/payment included) to a different
+    // address.
+    if has_pw {
+      p = emit_str(buf, p,
+        " (the password field would go in that address in a full browser; gist submits nothing)")
+    }
+    if has_pay {
+      p = emit_str(buf, p,
+        " (the payment field would go in that address in a full browser; gist submits nothing)")
+    }
+  }
+  // Encoding reroute: only a POST body has an encoding;
+  // under GET/dialog the formenctype is inert.
+  if eff_method == 1 {
+    if trust_flag(flags, 256) {
+      p = emit_str(buf, p,
+        " (sends fields as multipart/form-data)")
+    } else if trust_flag(flags, 512) {
+      if has_pw {
+        p = emit_str(buf, p,
+          " (sends fields as plain text: the password field would be readable in the body in a full browser; gist submits nothing)")
+      }
+      if has_pay {
+        p = emit_str(buf, p,
+          " (sends fields as plain text: the payment field would be readable in the body in a full browser; gist submits nothing)")
+      }
+      if !has_pw && !has_pay {
+        p = emit_str(buf, p, " (sends fields as plain text)")
+      }
+    } else if trust_flag(flags, 1024) {
+      p = emit_str(buf, p, " (sends fields url-encoded)")
+    }
+  }
+  if trust_flag(flags, 2048) && eff_method != 2
+    && form_has_required(a.doc, node.form_id) {
+    p = emit_str(buf, p,
+      " (skips validation in a full browser)")
+  }
+  // Password sent unencrypted by this button's reroute,
+  // when the form note has not already said so (a dialog
+  // form's note says nothing, so its POST button must).
+  if (has_pw || has_pay) && eff_method == 1
+    && (trust_flag(flags, 4) || trust_flag(flags, 64))
+    && action_unencrypted(a.doc, eff_off, eff_len, a.page_url)
+    && (form_method == 2
+      || !action_unencrypted(a.doc, form_off, form_len,
+        a.page_url)) {
+    if has_pw {
+      p = emit_str(buf, p,
+        " (password would be sent unencrypted via this button in a full browser; gist submits nothing)")
+    }
+    if has_pay {
+      p = emit_str(buf, p,
+        " (payment would be sent unencrypted via this button in a full browser; gist submits nothing)")
+    }
+  }
+  ret p
+}
+
+// rel= honesty: a sponsored link is a paid placement and
+// a ugc link is user-generated -- both are facts about
+// why the link is on the page that the reader is owed in
+// words. Identity is said hedged: rel=me/author is the
+// page's claim about who it is (gist does not verify the
+// backlink a verifier would check), so it reads as a
+// claim, never as a verified identity. rel=opener
+// explicitly grants a new window access back to this
+// page; without a new-window target it is inert and
+// stays plain, as do nofollow/noopener/noreferrer
+// (search-engine/window-handle talk, not reader talk).
+fn emit_rel_trust(buf: []u8, pos: i64, flags: i64,
+  allow_opener: bool) -> i64 {
+  p := pos
+  if trust_flag(flags, 64) {
+    p = emit_str(buf, p, " (sponsored link)")
+  }
+  if trust_flag(flags, 128) {
+    p = emit_str(buf, p, " (user-generated link)")
+  }
+  if trust_flag(flags, 4) {
+    p = emit_str(buf, p,
+      " (rel=me: claims to be the same person elsewhere)")
+  }
+  if trust_flag(flags, 8) {
+    p = emit_str(buf, p, " (author link)")
+  }
+  if trust_flag(flags, 33554432) {
+    p = emit_str(buf, p, " (license link)")
+  }
+  if trust_flag(flags, 67108864) {
+    p = emit_str(buf, p, " (help link)")
+  }
+  if trust_flag(flags, 268435456) {
+    p = emit_str(buf, p, " (next page)")
+  }
+  if trust_flag(flags, 536870912) {
+    p = emit_str(buf, p, " (previous page)")
+  }
+  if trust_flag(flags, 2147483648) {
+    p = emit_str(buf, p, " (permalink)")
+  }
+  if trust_flag(flags, 4294967296) {
+    p = emit_str(buf, p, " (tag link)")
+  }
+  if trust_flag(flags, 8589934592) {
+    p = emit_str(buf, p, " (first page)")
+  }
+  if trust_flag(flags, 17179869184) {
+    p = emit_str(buf, p, " (last page)")
+  }
+  if trust_flag(flags, 34359738368) {
+    p = emit_str(buf, p, " (up one level)")
+  }
+  if trust_flag(flags, 68719476736) {
+    p = emit_str(buf, p, " (external link)")
+  }
+  if trust_flag(flags, 137438953472) {
+    p = emit_str(buf, p, " (search link)")
+  }
+  if trust_flag(flags, 274877906944) {
+    p = emit_str(buf, p, " (index link)")
+  }
+  if trust_flag(flags, 549755813888) {
+    p = emit_str(buf, p, " (contents link)")
+  }
+  if allow_opener && trust_flag(flags, 16)
+    && trust_flag(flags, 1) {
+    p = emit_str(buf, p,
+      " (rel=opener: the new window can reach back to this page in a full browser; gist opens it here)")
+  }
+  ret p
+}
+
+// Downgrade honesty: on an https page, a link/form action
+// that lands on plain http leaves the encrypted site for
+// an unencrypted one -- said in words, same-host included
+// (that is exactly the case a reader would not suspect).
+// A relative target inherits the page scheme unless a
+// <base href> re-homes it onto http; protocol-relative
+// inherits https and stays plain. On an http page there
+// is no downgrade to name.
+fn emit_downgrade_trust(a: ActionArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  pool := a.doc.text_pool
+  page_colon := trust_scheme_colon(a.page_url, 0, len(a.page_url))
+  if page_colon <= 0
+    || !trust_scheme_eq(a.page_url, 0, page_colon, "https") {
+    ret p
+  }
+  colon := trust_scheme_colon(pool, a.off, a.count)
+  downgrade := false
+  if colon > 0 {
+    downgrade = trust_scheme_eq(pool, a.off, colon, "http")
+  } else {
+    start := 0
+    for start < a.count && pool[a.off + start] <= 32 { start += 1 }
+    proto_rel := start + 1 < a.count
+      && (pool[a.off + start] == 47 || pool[a.off + start] == 92)
+      && (pool[a.off + start + 1] == 47
+        || pool[a.off + start + 1] == 92)
+    if !proto_rel && a.doc.base_len > 0 {
+      base_colon := trust_scheme_colon(pool, a.doc.base_off,
+        a.doc.base_len)
+      if base_colon > 0 && trust_scheme_eq(pool,
+        a.doc.base_off, base_colon, "http") {
+        downgrade = true
+      }
+    }
+  }
+  if downgrade {
+    ret emit_str(buf, p, " (downgrade to unencrypted http)")
+  }
+  ret p
+}
+
+fn trust_host_ends(host: []u8, suffix: []u8) -> bool {
+  if len(host) <= len(suffix) { ret false }
+  base := len(host) - len(suffix)
+  for k in 0..len(suffix) {
+    if host[base + k] != suffix[k] { ret false }
+  }
+  ret true
+}
+
+// Host-shape honesty: a destination host that is not an
+// ordinary public name says what it is -- a punycode
+// (xn--) label can impersonate a familiar name, a bare
+// IP address has no name to check, a localhost/.local/
+// single-label host is on the reader's own network, and
+// a .onion host is unreachable without Tor. Same-site
+// destinations and hosts the link text already names
+// verbatim stay plain: the shape is already visible.
+// Numeric IP host in any form browsers accept
+// (inet_aton): dotted quad, short forms (127.1,
+// 192.168.257), a single 32-bit number (2130706433),
+// and hex/octal parts (0x7f000001, 0177.0.0.1). All of
+// these reach a bare address with no name to check, so
+// they are judged IP hosts, not local names or plain
+// dotted words. A part out of range for its position,
+// or any non-numeric part, is not an IP host.
+fn trust_host_is_numeric_ip(host: []u8) -> bool {
+  parts := 0
+  vals := alloc(i64, 4)
+  i := 0
+  for i <= len(host) {
+    j := i
+    for j < len(host) && host[j] != 46 { j += 1 }
+    if j == i || parts >= 4 { ret false }
+    val := 0
+    if j - i > 2 && host[i] == 48
+      && (host[i + 1] == 120 || host[i + 1] == 88) {
+      for k in i + 2..j {
+        d := trust_hex(host[k])
+        if d < 0 { ret false }
+        val = val * 16 + d
+        if val > 4294967295 { ret false }
+      }
+    } else if j - i > 1 && host[i] == 48 {
+      for k in i..j {
+        if host[k] < 48 || host[k] > 55 { ret false }
+        val = val * 8 + i64(host[k] - 48)
+        if val > 4294967295 { ret false }
+      }
+    } else {
+      for k in i..j {
+        if host[k] < 48 || host[k] > 57 { ret false }
+        val = val * 10 + i64(host[k] - 48)
+        if val > 4294967295 { ret false }
+      }
+    }
+    vals[parts] = val
+    parts += 1
+    if j >= len(host) { break }
+    i = j + 1
+    if i > len(host) { ret false }
+  }
+  if parts == 1 { ret true }
+  for k in 0..parts - 1 {
+    if vals[k] > 255 { ret false }
+  }
+  last_max := 255
+  if parts == 2 { last_max = 16777215 }
+  if parts == 3 { last_max = 65535 }
+  ret vals[parts - 1] <= last_max
+}
+
+struct ShapeArgs {
+  buf: []u8, pos: i64, doc: GistDoc, node: GistNode,
+  host: []u8, page_url: []u8,
+}
+fn emit_host_shape_trust(a: ShapeArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  host := a.host
+  if len(host) == 0 { ret p }
+  page_host := trust_page_host(a.page_url)
+  if len(page_host) > 0 && trust_hosts_match(host, page_host) {
+    ret p
+  }
+  pool := a.doc.text_pool
+  cand := trust_text_host(pool, a.node.text_off, a.node.text_len)
+  if len(cand) > 0 && trust_hosts_match(cand, host) { ret p }
+  puny := false
+  label_start := 0
+  for k in 0..len(host) + 1 {
+    if k == len(host) || host[k] == 46 {
+      if k - label_start > 4 && host[label_start] == 120
+        && host[label_start + 1] == 110
+        && host[label_start + 2] == 45
+        && host[label_start + 3] == 45 {
+        puny = true
+      }
+      label_start = k + 1
+    }
+  }
+  is_ip := false
+  if host[0] == 91 { is_ip = true }
+  if !is_ip && trust_host_is_numeric_ip(host) { is_ip = true }
+  has_dot := false
+  for k in 0..len(host) { if host[k] == 46 { has_dot = true } }
+  is_local := !has_dot
+  if len(host) == 9
+    && trust_contains(host, 0, len(host), "localhost") {
+    is_local = true
+  }
+  if trust_host_ends(host, ".localhost")
+    || trust_host_ends(host, ".local")
+    || trust_host_ends(host, ".internal")
+    || trust_host_ends(host, ".home")
+    || trust_host_ends(host, ".lan")
+    || trust_host_ends(host, ".intranet") {
+    is_local = true
+  }
+  // Percent-encoded or malformed hosts (empty label,
+  // underscore, label starting/ending with a hyphen,
+  // an over-long label/host, or an all-numeric dotted
+  // host that is out of IP range and will not resolve
+  // as a name either) are not ordinary names.
+  has_pct := false
+  has_non_ascii := false
+  malformed := false
+  if len(host) > 253 { malformed = true }
+  ls := 0
+  for k in 0..len(host) + 1 {
+    if k < len(host) && host[k] == 37 { has_pct = true }
+    if k < len(host) && host[k] >= 128 { has_non_ascii = true }
+    if k < len(host) && host[k] == 95 { malformed = true }
+    if k == len(host) || host[k] == 46 {
+      if k == ls { malformed = true }
+      if k - ls > 63 { malformed = true }
+      if k > ls && (host[ls] == 45 || host[k - 1] == 45) {
+        malformed = true
+      }
+      ls = k + 1
+    }
+  }
+  if !is_ip && has_dot {
+    numericish := true
+    for k in 0..len(host) {
+      c := host[k]
+      if !((c >= 48 && c <= 57) || c == 46) {
+        numericish = false
+      }
+    }
+    if numericish { malformed = true }
+  }
+  if host[0] == 91 { malformed = false; has_non_ascii = false }
+  label := ""
+  tail := ")"
+  if has_pct {
+    label = " (percent-encoded host "
+    tail = "; check it is the site you mean)"
+  } else if has_non_ascii {
+    label = " (non-ASCII host "
+    tail = "; check it is the site you mean)"
+  } else if puny {
+    label = " (punycode host "
+    tail = "; check it is the site you mean)"
+  } else if trust_host_ends(host, ".onion") {
+    label = " (onion-service host "
+    tail = "; gist cannot reach it without Tor)"
+  } else if is_ip {
+    label = " (IP-address host "
+  } else if malformed {
+    label = " (malformed host "
+  } else if is_local {
+    label = " (local-network host "
+  }
+  if len(label) == 0 { ret p }
+  p = emit_str(buf, p, label)
+  p = emit_escaped_slice(EmitArgs{buf:buf, pos:p, pool:host,
+    off:0, count:len(host), preserve_nl:false})
+  ret emit_str(buf, p, tail)
+}
+
+// Explicit port of an authority-bearing URL slice, or -1
+// (none/malformed). Userinfo and [IPv6] colons are not
+// ports. A malformed port (non-digit, 0, >65535) is -2:
+// resolve_url would fetch it as-is and curl would refuse,
+// so it is said in words instead of failing silently.
+fn trust_url_port(pool: []u8, off: i64, count: i64) -> i64 {
+  colon := trust_scheme_colon(pool, off, count)
+  host := trust_host(pool, off, count, colon)
+  if len(host) == 0 { ret -1 }
+  start := 0
+  for start < count && pool[off + start] <= 32 { start += 1 }
+  auth := -1
+  if colon > 0 {
+    j := colon + 1
+    for j < count && pool[off + j] <= 32 { j += 1 }
+    if j + 1 < count
+      && (pool[off + j] == 47 || pool[off + j] == 92)
+      && (pool[off + j + 1] == 47 || pool[off + j + 1] == 92) {
+      auth = j + 2
+    }
+  } else if start + 1 < count
+    && (pool[off + start] == 47 || pool[off + start] == 92)
+    && (pool[off + start + 1] == 47
+      || pool[off + start + 1] == 92) {
+    auth = start + 2
+  }
+  if auth < 0 { ret -1 }
+  auth_end := auth
+  for auth_end < count {
+    c := pool[off + auth_end]
+    if c == 47 || c == 92 || c == 63 || c == 35 { break }
+    auth_end += 1
+  }
+  host_at := auth
+  for k in auth..auth_end {
+    if pool[off + k] == 64 { host_at = k + 1 }
+  }
+  port_at := -1
+  if host_at < auth_end && pool[off + host_at] == 91 {
+    for k in host_at..auth_end {
+      if pool[off + k] == 93 {
+        if k + 1 < auth_end && pool[off + k + 1] == 58 {
+          port_at = k + 2
+        }
+        break
+      }
+    }
+  } else {
+    for k in host_at..auth_end {
+      if pool[off + k] == 58 { port_at = k + 1; break }
+    }
+  }
+  if port_at < 0 { ret -1 }
+  if port_at >= auth_end { ret -2 }
+  val := 0
+  for k in port_at..auth_end {
+    c := pool[off + k]
+    if c < 48 || c > 57 { ret -2 }
+    val = val * 10 + i64(c - 48)
+    if val > 65535 { ret -2 }
+  }
+  if val == 0 { ret -2 }
+  ret val
+}
+
+// Port honesty: a non-standard port is a different
+// origin than the name suggests (example.com:8443 is
+// not the example.com the reader knows), and a malformed
+// port will not fetch at all. Default ports (80/443,
+// spelled out or not), the page's own port on the
+// page's own host, and plain relative links stay plain;
+// a relative link re-homed by an http(s) <base> with a
+// port is judged on the base.
+fn emit_port_trust(a: ActionArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  pool := a.doc.text_pool
+  colon := trust_scheme_colon(pool, a.off, a.count)
+  start := 0
+  for start < a.count && pool[a.off + start] <= 32 { start += 1 }
+  proto_rel := start + 1 < a.count
+    && (pool[a.off + start] == 47 || pool[a.off + start] == 92)
+    && (pool[a.off + start + 1] == 47
+      || pool[a.off + start + 1] == 92)
+  src_off := a.off
+  src_count := a.count
+  scheme := ""
+  if colon > 0 {
+    if trust_scheme_eq(pool, a.off, colon, "https") {
+      scheme = "https"
+    } else if trust_scheme_eq(pool, a.off, colon, "http") {
+      scheme = "http"
+    } else { ret p }
+  } else if proto_rel {
+    page_colon := trust_scheme_colon(a.page_url, 0,
+      len(a.page_url))
+    if page_colon > 0 && trust_scheme_eq(a.page_url, 0,
+      page_colon, "http") {
+      scheme = "http"
+    } else { scheme = "https" }
+  } else if a.doc.base_len > 0 {
+    base_colon := trust_scheme_colon(pool, a.doc.base_off,
+      a.doc.base_len)
+    if base_colon <= 0 { ret p }
+    if trust_scheme_eq(pool, a.doc.base_off, base_colon,
+      "https") {
+      scheme = "https"
+    } else if trust_scheme_eq(pool, a.doc.base_off,
+      base_colon, "http") {
+      scheme = "http"
+    } else { ret p }
+    src_off = a.doc.base_off
+    src_count = a.doc.base_len
+  } else { ret p }
+  port := trust_url_port(pool, src_off, src_count)
+  if port == -1 { ret p }
+  if port == -2 {
+    ret emit_str(buf, p, " (malformed port in address)")
+  }
+  if scheme == "https" && port == 443 { ret p }
+  if scheme == "http" && port == 80 { ret p }
+  // The page's own host on the page's own port is home.
+  host := trust_effective_host(HostArgs{doc:a.doc,
+    page_url:a.page_url, off:a.off, count:a.count})
+  page_host := trust_page_host(a.page_url)
+  if len(host) > 0 && len(page_host) > 0
+    && trust_hosts_match(host, page_host) {
+    page_port := trust_url_port(a.page_url, 0, len(a.page_url))
+    if page_port == port { ret p }
+  }
+  p = emit_str(buf, p, " (non-standard port ")
+  p = emit_int(buf, p, port)
+  ret emit_str(buf, p, ")")
+}
+
+// hreflang honesty: a link that declares its language
+// says so in words -- a language switcher whose labels
+// are flags or codes alone must not be a guessing game.
+// Common codes get their English name; an unlisted code
+// is shown as-is; x-default is the fallback version.
+fn emit_hreflang_trust(buf: []u8, pos: i64, flags: i64) -> i64 {
+  // Packed hreflang lives in bits 8..22; higher trust
+  // bits (referrerpolicy) are masked out of the decode.
+  v := (flags / 256) - ((flags / 256) / 32768) * 32768
+  if v <= 0 { ret pos }
+  code := alloc(u8, 3)
+  n := 0
+  for v > 0 && n < 3 {
+    d := v - (v / 32) * 32
+    if d < 1 || d > 26 { ret pos }
+    code[n] = u8(96 + d)
+    n += 1
+    v = v / 32
+  }
+  if v > 0 { ret pos }
+  code = sub(code, 0, n)
+  if n == 1 && code[0] == 120 {
+    ret emit_str(buf, pos, " (default language version)")
+  }
+  names := "en=English fr=French es=Spanish de=German it=Italian pt=Portuguese nl=Dutch sv=Swedish da=Danish nb=Norwegian no=Norwegian fi=Finnish pl=Polish cs=Czech sk=Slovak hu=Hungarian ro=Romanian bg=Bulgarian el=Greek tr=Turkish ru=Russian uk=Ukrainian ar=Arabic he=Hebrew fa=Persian ur=Urdu hi=Hindi bn=Bengali ta=Tamil te=Telugu ja=Japanese ko=Korean zh=Chinese vi=Vietnamese th=Thai id=Indonesian ms=Malay fil=Filipino sw=Swahili ga=Irish cy=Welsh eu=Basque ca=Catalan gl=Galician hr=Croatian sr=Serbian sl=Slovenian lt=Lithuanian lv=Latvian et=Estonian"
+  i := 0
+  for i < len(names) {
+    j := i
+    for j < len(names) && names[j] != 32 { j += 1 }
+    eq := -1
+    for k in i..j {
+      if names[k] == 61 { eq = k; break }
+    }
+    if eq > i && eq - i == n
+      && trust_contains(names, i, eq - i, code) {
+      p := emit_str(buf, pos, " (in ")
+      p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+        pool:names, off:eq + 1, count:j - eq - 1,
+        preserve_nl:false})
+      ret emit_str(buf, p, ")")
+    }
+    i = j + 1
+  }
+  p2 := emit_str(buf, pos, " (hreflang: ")
+  p2 = emit_escaped_slice(EmitArgs{buf:buf, pos:p2,
+    pool:code, off:0, count:n, preserve_nl:false})
+  ret emit_str(buf, p2, ")")
+}
+
+// Tracking-parameter honesty: utm_*/fbclid/gclid-style
+// query parameters exist to report the click to an
+// advertiser/analytics -- named in words, once, however
+// many there are. Ordinary query parameters (search,
+// page, id) stay plain, and a parameter merely
+// containing the letters (xutm_source, ref) never
+// triggers. The address itself is followed as-is:
+// stripping could break a signed link.
+fn trust_has_tracking_params(doc: GistDoc, off: i64,
+  count: i64) -> bool {
+  pool := doc.text_pool
+  q := -1
+  for k in 0..count {
+    c := pool[off + k]
+    if c == 35 { break }
+    if c == 63 { q = k; break }
+  }
+  if q < 0 { ret false }
+  known := "fbclid gclid dclid msclkid mc_eid mc_cid igshid yclid twclid li_fat_id vero_id _hsenc _hsmi hsctatracking rb_clickid s_cid"
+  i := q + 1
+  for i < count {
+    j := i
+    for j < count {
+      c := pool[off + j]
+      if c == 38 || c == 59 || c == 35 { break }
+      j += 1
+    }
+    eq := j
+    for k in i..j {
+      if pool[off + k] == 61 { eq = k; break }
+    }
+    name_len := eq - i
+    hit := false
+    if name_len > 4 {
+      pre := "utm_"
+      ok := true
+      for k in 0..4 {
+        c := pool[off + i + k]
+        if c >= 65 && c <= 90 { c = c + 32 }
+        if c != pre[k] { ok = false }
+      }
+      if ok { hit = true }
+    }
+    if !hit && name_len > 0 {
+      t := 0
+      for t < len(known) {
+        e := t
+        for e < len(known) && known[e] != 32 { e += 1 }
+        if e - t == name_len {
+          same := true
+          for k in 0..name_len {
+            c := pool[off + i + k]
+            if c >= 65 && c <= 90 { c = c + 32 }
+            if c != known[t + k] { same = false }
+          }
+          if same { hit = true }
+        }
+        t = e + 1
+      }
+    }
+    if hit { ret true }
+    if j >= count || pool[off + j] == 35 { break }
+    i = j + 1
+  }
+  ret false
+}
+
+fn emit_tracking_trust(a: ActionArgs) -> i64 {
+  if trust_has_tracking_params(a.doc, a.off, a.count) {
+    ret emit_str(a.buf, a.pos,
+      " (tracking parameters in address)")
+  }
+  ret a.pos
+}
+
+// Case-insensitive whole-word membership of a pool slice
+// in a space-separated lowercase list.
+fn trust_word_in_list(list: []u8, pool: []u8, off: i64,
+  count: i64) -> bool {
+  if count <= 0 { ret false }
+  i := 0
+  for i < len(list) {
+    j := i
+    for j < len(list) && list[j] != 32 { j += 1 }
+    if j - i == count {
+      same := true
+      for k in 0..count {
+        c := pool[off + k]
+        if c >= 65 && c <= 90 { c = c + 32 }
+        if c != list[i + k] { same = false }
+      }
+      if same { ret true }
+    }
+    i = j + 1
+  }
+  ret false
+}
+
+// Shortener honesty: a bit.ly/t.co-style address hides
+// its real destination behind a redirect the reader
+// cannot see from the label -- said in words, with the
+// shortener host, even when the text names the short
+// address verbatim (the destination is still hidden).
+// Subdomains of a shortener count; a lookalike host that
+// merely contains the name (bit.ly.evil.example,
+// notbit.ly) does not.
+fn trust_host_is_shortener(host: []u8) -> bool {
+  if len(host) == 0 { ret false }
+  known := "bit.ly t.co tinyurl.com goo.gl ow.ly is.gd v.gd buff.ly rb.gy cutt.ly shorturl.at rebrand.ly bl.ink lnkd.in trib.al amzn.to fb.me wp.me ift.tt dlvr.it soo.gd s.id adf.ly bc.vc j.mp q.gs po.st u.to x.co qr.ae shorte.st yourls.org"
+  hit := trust_word_in_list(known, host, 0, len(host))
+  if !hit {
+    i := 0
+    for i < len(known) && !hit {
+      j := i
+      for j < len(known) && known[j] != 32 { j += 1 }
+      if len(host) > j - i + 1
+        && trust_host_ends(host, sub(known, i, j)) {
+        base := len(host) - (j - i)
+        if host[base - 1] == 46 { hit = true }
+      }
+      i = j + 1
+    }
+  }
+  ret hit
+}
+
+struct ShortArgs {
+  buf: []u8, pos: i64, host: []u8, lead: []u8, tail: []u8,
+}
+fn emit_shortener_trust(a: ShortArgs) -> i64 {
+  if !trust_host_is_shortener(a.host) { ret a.pos }
+  p := emit_str(a.buf, a.pos, a.lead)
+  p = emit_escaped_slice(EmitArgs{buf:a.buf, pos:p,
+    pool:a.host, off:0, count:len(a.host),
+    preserve_nl:false})
+  ret emit_str(a.buf, p, a.tail)
+}
+
+// Source judgment for silently-fetched media (image,
+// video/audio, poster): a source that hides or reports
+// the reader is said on its caption/label -- a
+// shortener host (real source hidden), tracking
+// parameters, an http address on an https page (gist
+// tries https instead for images/posters, see
+// upgrade_mixed_image_url), referrerpolicy=unsafe-url
+// cross-host, and a declared 1x1 image (the classic
+// tracking pixel; it still appears, downscaled like
+// every image). An ordinary cross-host CDN source
+// stays plain: third-party hosting alone is not an
+// accusation, and a signed (token-parameter) address
+// is ordinary too.
+struct SrcJudgeArgs {
+  doc: GistDoc, off: i64, count: i64, page_url: []u8,
+  decl_w: i64, decl_h: i64, rp_unsafe: bool,
+  attribution: bool, credentials: bool,
+}
+fn src_judgment(a: SrcJudgeArgs) -> i64 {
+  flags := 0
+  if a.count == 0 { ret 0 }
+  host := trust_effective_host(HostArgs{doc:a.doc,
+    page_url:a.page_url, off:a.off, count:a.count})
+  if trust_host_is_shortener(host) { flags += 1 }
+  if trust_has_tracking_params(a.doc, a.off, a.count) {
+    flags += 2
+  }
+  page_colon := trust_scheme_colon(a.page_url, 0,
+    len(a.page_url))
+  if page_colon > 0
+    && trust_scheme_eq(a.page_url, 0, page_colon, "https")
+    && action_unencrypted(a.doc, a.off, a.count,
+      a.page_url) {
+    flags += 4
+  }
+  if a.decl_w == 1 && a.decl_h == 1 { flags += 8 }
+  if a.rp_unsafe && len(host) > 0 {
+    page_host := trust_page_host(a.page_url)
+    if len(page_host) == 0
+      || !trust_hosts_match(host, page_host) {
+      flags += 16
+    }
+  }
+  if a.attribution { flags += 32 }
+  if a.credentials { flags += 64 }
+  ret flags
+}
+
+fn image_src_judgment(doc: GistDoc, node: GistNode,
+  page_url: []u8) -> i64 {
+  ret src_judgment(SrcJudgeArgs{doc:doc,
+    off:node.target_off, count:node.target_len,
+    page_url:page_url, decl_w:node.img_w,
+    decl_h:node.img_h, rp_unsafe:trust_flag(node.level, 1),
+    attribution:trust_flag(node.level, 4),
+    credentials:trust_flag(node.level, 8)})
+}
+
+struct SrcTrustArgs {
+  buf: []u8, pos: i64, doc: GistDoc, off: i64,
+  count: i64, page_url: []u8, flags: i64, noun: []u8,
+  lead_space: bool,
+}
+fn emit_src_trust(a: SrcTrustArgs) -> i64 {
+  if a.flags == 0 { ret a.pos }
+  buf := a.buf
+  p := a.pos
+  first := true
+  if trust_flag(a.flags, 1) {
+    host := trust_effective_host(HostArgs{doc:a.doc,
+      page_url:a.page_url, off:a.off, count:a.count})
+    if !(first && !a.lead_space) {
+      p = emit_str(buf, p, " ")
+    }
+    p = emit_str(buf, p, "(")
+    p = emit_str(buf, p, a.noun)
+    p = emit_shortener_trust(ShortArgs{buf:buf, pos:p,
+      host:host, lead:" from link shortener ",
+      tail:"; real source hidden)"})
+    first = false
+  }
+  if trust_flag(a.flags, 2) {
+    if !(first && !a.lead_space) {
+      p = emit_str(buf, p, " ")
+    }
+    p = emit_str(buf, p, "(tracking parameters in ")
+    p = emit_str(buf, p, a.noun)
+    p = emit_str(buf, p, " address)")
+    first = false
+  }
+  if trust_flag(a.flags, 4) {
+    if !(first && !a.lead_space) {
+      p = emit_str(buf, p, " ")
+    }
+    p = emit_str(buf, p, "(")
+    p = emit_str(buf, p, a.noun)
+    if len(a.noun) == 5 && a.noun[0] != 105 {
+      // video/audio: gist fetches no media, so no
+      // upgrade was tried; the address is just http.
+      p = emit_str(buf, p,
+        " address is unencrypted http)")
+    } else {
+      p = emit_str(buf, p,
+        " address was unencrypted http; gist tried https instead)")
+    }
+    first = false
+  }
+  if trust_flag(a.flags, 16) {
+    if !(first && !a.lead_space) {
+      p = emit_str(buf, p, " ")
+    }
+    p = emit_str(buf, p, "(")
+    p = emit_str(buf, p, a.noun)
+    p = emit_str(buf, p,
+      " asks for the full page address as referrer in a full browser; gist sends no referrer)")
+    first = false
+  }
+  if trust_flag(a.flags, 8) {
+    if !(first && !a.lead_space) {
+      p = emit_str(buf, p, " ")
+    }
+    p = emit_str(buf, p,
+      "(1x1 image: likely a tracking pixel)")
+    first = false
+  }
+  if trust_flag(a.flags, 32) {
+    if !(first && !a.lead_space) {
+      p = emit_str(buf, p, " ")
+    }
+    p = emit_str(buf, p,
+      "(attribution reporting in a full browser; gist does not register it)")
+    first = false
+  }
+  if trust_flag(a.flags, 64) {
+    if !(first && !a.lead_space) {
+      p = emit_str(buf, p, " ")
+    }
+    p = emit_str(buf, p, "(")
+    p = emit_str(buf, p, a.noun)
+    p = emit_str(buf, p,
+      " would be fetched with credentials in a full browser; gist sends none)")
+    first = false
+  }
+  ret p
+}
+
+struct ImgTrustArgs {
+  buf: []u8, pos: i64, doc: GistDoc, node: GistNode,
+  page_url: []u8, lead_space: bool,
+}
+fn emit_image_src_trust(a: ImgTrustArgs) -> i64 {
+  ret emit_src_trust(SrcTrustArgs{buf:a.buf, pos:a.pos,
+    doc:a.doc, off:a.node.target_off,
+    count:a.node.target_len, page_url:a.page_url,
+    flags:image_src_judgment(a.doc, a.node, a.page_url),
+    noun:"image", lead_space:a.lead_space})
+}
+
+// Percent-decode a query value (up to the caller's
+// repeat limit): "%3A%2F%2F" becomes "://". A stray or
+// malformed % is kept as-is.
+fn trust_pct_decode(pool: []u8, off: i64, count: i64) -> []u8 {
+  out := alloc(u8, count + 1)
+  p := 0
+  i := 0
+  for i < count {
+    if pool[off + i] == 37 && i + 2 < count
+      && trust_hex(pool[off + i + 1]) >= 0
+      && trust_hex(pool[off + i + 2]) >= 0 {
+      out[p] = u8(trust_hex(pool[off + i + 1]) * 16
+        + trust_hex(pool[off + i + 2]))
+      p += 1
+      i += 3
+      continue
+    }
+    out[p] = pool[off + i]
+    p += 1
+    i += 1
+  }
+  ret sub(out, 0, p)
+}
+
+// Redirect-parameter honesty: "?url=https://elsewhere",
+// "?next=//elsewhere", an OAuth "?redirect_uri=..." --
+// the address the reader sees is this site, but a
+// parameter carries the real next destination. When a
+// known redirect parameter decodes (once or twice, for
+// double-encoded values) to a web address on a different
+// host than the link itself, that host is said in words.
+// A same-host or relative parameter value is ordinary
+// navigation and stays plain; a script value is named
+// as such. Only the first such parameter is judged.
+fn emit_redirect_param_trust(a: ActionArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  pool := a.doc.text_pool
+  q := -1
+  for k in 0..a.count {
+    c := pool[a.off + k]
+    if c == 35 { break }
+    if c == 63 { q = k; break }
+  }
+  if q < 0 { ret p }
+  names := "url redirect redirect_uri redirect_url return return_url returnto return_to next target dest destination continue goto out callback success_url failure_url cancel_url post_redirect_uri"
+  outer_host := trust_effective_host(HostArgs{doc:a.doc,
+    page_url:a.page_url, off:a.off, count:a.count})
+  i := q + 1
+  for i < a.count {
+    j := i
+    for j < a.count {
+      c := pool[a.off + j]
+      if c == 38 || c == 59 || c == 35 { break }
+      j += 1
+    }
+    eq := j
+    for k in i..j {
+      if pool[a.off + k] == 61 { eq = k; break }
+    }
+    if eq < j && trust_word_in_list(names, pool,
+      a.off + i, eq - i) {
+      val := trust_pct_decode(pool, a.off + eq + 1, j - eq - 1)
+      rounds := 0
+      for rounds < 2 {
+        colon := trust_scheme_colon(val, 0, len(val))
+        host := trust_host(val, 0, len(val), colon)
+        if len(host) > 0 || colon > 0 { break }
+        next_val := trust_pct_decode(val, 0, len(val))
+        if len(next_val) == len(val) { break }
+        val = next_val
+        rounds += 1
+      }
+      colon2 := trust_scheme_colon(val, 0, len(val))
+      if colon2 > 0
+        && (trust_scheme_eq(val, 0, colon2, "javascript")
+          || trust_scheme_eq(val, 0, colon2, "vbscript")) {
+        ret emit_str(buf, p,
+          " (redirect parameter is a script address, not followed)")
+      }
+      host2 := trust_host(val, 0, len(val), colon2)
+      if len(host2) > 0
+        && (len(outer_host) == 0
+          || !trust_hosts_match(host2, outer_host)) {
+        p = emit_str(buf, p, " (redirect parameter points to ")
+        p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+          pool:host2, off:0, count:len(host2),
+          preserve_nl:false})
+        ret emit_str(buf, p, ")")
+      }
+      ret p
+    }
+    if j >= a.count || pool[a.off + j] == 35 { break }
+    i = j + 1
+  }
+  ret p
+}
+
+// Sensitive-parameter honesty: an address carrying
+// ?password=, ?api_key=, ?access_token= (or an OAuth
+// #access_token= fragment) leaks a credential to
+// anyone the address is shared with, and to the
+// destination's logs -- said in words, hedged as
+// "sensitive-looking" because only the name is judged,
+// never the value. An ?email= parameter carrying an
+// actual address is named too. Ordinary parameters
+// (q, page, id, ref) stay plain. The address is
+// followed as-is: stripping would break the link.
+fn emit_sensitive_param_trust(a: ActionArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  pool := a.doc.text_pool
+  names := "password passwd pwd api_key apikey api-key access_token auth_token id_token refresh_token token secret client_secret private_key session_key aws_secret_access_key"
+  seg := 0
+  for seg < 2 {
+    start := -1
+    want := u8(63)
+    if seg == 1 { want = u8(35) }
+    for k in 0..a.count {
+      if pool[a.off + k] == want { start = k + 1; break }
+      if seg == 0 && pool[a.off + k] == 35 { break }
+    }
+    if start >= 0 {
+      i := start
+      for i < a.count {
+        j := i
+        for j < a.count {
+          c := pool[a.off + j]
+          if c == 38 || c == 59 { break }
+          if seg == 0 && c == 35 { break }
+          j += 1
+        }
+        eq := j
+        for k in i..j {
+          if pool[a.off + k] == 61 { eq = k; break }
+        }
+        if eq < j && eq > i {
+          if trust_word_in_list(names, pool, a.off + i,
+            eq - i) {
+            ret emit_str(buf, p,
+              " (sensitive-looking parameter in address)")
+          }
+          if trust_word_in_list("email e-mail", pool,
+            a.off + i, eq - i) {
+            val := trust_pct_decode(pool, a.off + eq + 1,
+              j - eq - 1)
+            if trust_contains(val, 0, len(val), "@") {
+              ret emit_str(buf, p,
+                " (email address in address)")
+            }
+          }
+        }
+        if j >= a.count { break }
+        if seg == 0 && pool[a.off + j] == 35 { break }
+        i = j + 1
+      }
+    }
+    seg += 1
+  }
+  ret p
+}
+
+// Extension of a filename-like slice ("report.PDF)" ->
+// "pdf"), or "" when there is no plausible extension:
+// no dot, empty stem, or an ext that does not start
+// with a letter (version numbers are not filenames).
+fn trust_ext_of(pool: []u8, off: i64, count: i64) -> []u8 {
+  lo := 0
+  hi := count
+  for lo < hi && pool[off + lo] <= 32 { lo += 1 }
+  for hi > lo {
+    c := pool[off + hi - 1]
+    if c <= 32 || c == 41 || c == 93 || c == 125 || c == 34
+      || c == 39 || c == 62 || c == 44 || c == 59 || c == 58
+      || c == 33 || c == 63 || c == 46 {
+      hi -= 1
+    } else { break }
+  }
+  seg := lo
+  for k in lo..hi {
+    if pool[off + k] == 47 || pool[off + k] == 92 { seg = k + 1 }
+  }
+  dot := -1
+  for k in seg..hi {
+    if pool[off + k] == 46 { dot = k }
+  }
+  if dot <= seg || hi - dot - 1 < 1 || hi - dot - 1 > 10 {
+    ret ""
+  }
+  c0 := pool[off + dot + 1]
+  if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
+    ret ""
+  }
+  out := alloc(u8, hi - dot - 1)
+  for k in dot + 1..hi {
+    c := pool[off + k]
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+      || (c >= 48 && c <= 57)) {
+      ret ""
+    }
+    if c >= 65 && c <= 90 { c = c + 32 }
+    out[k - dot - 1] = c
+  }
+  ret sub(out, 0, hi - dot - 1)
+}
+// Extension the address itself ends in, judged on the
+// path only: query/fragment tricks ("file.pdf?x=.exe",
+// "file.exe#.pdf"), percent-encoded dots and ;params
+// do not change what the address names. A double
+// extension names the last one ("report.pdf.exe").
+fn trust_url_ext(pool: []u8, off: i64, count: i64) -> []u8 {
+  end := count
+  for k in 0..count {
+    if pool[off + k] == 63 || pool[off + k] == 35 {
+      end = k
+      break
+    }
+  }
+  for end > 0 && (pool[off + end - 1] <= 32
+    || pool[off + end - 1] == 47 || pool[off + end - 1] == 92) {
+    end -= 1
+  }
+  seg := 0
+  for k in 0..end {
+    if pool[off + k] == 47 || pool[off + k] == 92 { seg = k + 1 }
+  }
+  dec := alloc(u8, end - seg + 1)
+  dp := 0
+  k := seg
+  for k < end {
+    c := pool[off + k]
+    if c == 59 { break }
+    if c == 37 && k + 2 < end
+      && trust_hex(pool[off + k + 1]) >= 0
+      && trust_hex(pool[off + k + 2]) >= 0 {
+      v := trust_hex(pool[off + k + 1]) * 16
+        + trust_hex(pool[off + k + 2])
+      if v == 0 { break }
+      dec[dp] = u8(v)
+      dp += 1
+      k += 3
+      continue
+    }
+    dec[dp] = c
+    dp += 1
+    k += 1
+  }
+  ret trust_ext_of(dec, 0, dp)
+}
+fn trust_file_ext_known(ext: []u8) -> bool {
+  names := "pdf zip exe dmg msi apk deb rpm tar gz bz2 xz 7z rar doc docx xls xlsx ppt pptx txt csv json xml mp3 mp4 wav mov avi mkv png jpg jpeg gif svg webp ico epub mobi iso img bin sh py js css html htm php asp aspx jsp wasm dll jar war gem whl vsix crx xpi otf ttf woff woff2 tgz m4v mjs md markdown rtf ogg ogv text log oga"
+  i := 0
+  for i < len(names) {
+    j := i
+    for j < len(names) && names[j] != 32 { j += 1 }
+    if j - i == len(ext) {
+      same := true
+      for k in 0..len(ext) {
+        if ext[k] != names[i + k] { same = false }
+      }
+      if same { ret true }
+    }
+    i = j + 1
+  }
+  ret false
+}
+// Filename extension claimed by the link text itself
+// ("report.pdf", "Download report.pdf", "report.pdf
+// here"): first or last word only, and only a known
+// file extension -- a domain in the text (bank.com)
+// is a host claim, judged above, not a filename.
+fn trust_text_ext(pool: []u8, off: i64, count: i64) -> []u8 {
+  first_lo := -1
+  first_hi := -1
+  last_lo := -1
+  last_hi := -1
+  i := 0
+  for i < count {
+    for i < count && pool[off + i] <= 32 { i += 1 }
+    if i >= count { break }
+    j := i
+    for j < count && pool[off + j] > 32 { j += 1 }
+    if first_lo < 0 { first_lo = i; first_hi = j }
+    last_lo = i
+    last_hi = j
+    i = j
+  }
+  if first_lo < 0 { ret "" }
+  ext := trust_ext_of(pool, off + first_lo, first_hi - first_lo)
+  if len(ext) > 0 && trust_file_ext_known(ext) { ret ext }
+  ext2 := trust_ext_of(pool, off + last_lo, last_hi - last_lo)
+  if len(ext2) > 0 && trust_file_ext_known(ext2) { ret ext2 }
+  ret ""
+}
+fn trust_ext_alias(a: []u8, b: []u8) -> bool {
+  if len(a) == len(b) {
+    same := true
+    for k in 0..len(a) { if a[k] != b[k] { same = false } }
+    if same { ret true }
+  }
+  // Same format, two spellings: not a mismatch.
+  pairs := "jpg jpeg htm html tif tiff mpg mpeg"
+  i := 0
+  for i < len(pairs) {
+    j := i
+    for j < len(pairs) && pairs[j] != 32 { j += 1 }
+    k2 := j + 1
+    j2 := k2
+    for j2 < len(pairs) && pairs[j2] != 32 { j2 += 1 }
+    x := sub(pairs, i, j)
+    y := sub(pairs, k2, j2)
+    if (len(a) == len(x) && len(b) == len(y)
+        && trust_contains(a, 0, len(a), x)
+        && trust_contains(b, 0, len(b), y))
+      || (len(a) == len(y) && len(b) == len(x)
+        && trust_contains(a, 0, len(a), y)
+        && trust_contains(b, 0, len(b), x)) {
+      ret true
+    }
+    i = j2 + 1
+  }
+  ret false
+}
+// Download honesty: a download= link would save a file
+// in a full browser; gist opens it here and saves
+// nothing, said in words. When the claimed filename
+// (download= name, else the link text) ends in a
+// different extension than the address itself, that
+// mismatch is the label -- report.pdf that is really
+// an .exe must not read as a PDF. A download name on
+// a cross-site address is ignored by full browsers.
+struct DlArgs {
+  buf: []u8, pos: i64, doc: GistDoc, node: GistNode,
+  host: []u8, page_url: []u8,
+}
+fn emit_download_trust(a: DlArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  node := a.node
+  pool := a.doc.text_pool
+  actual := trust_url_ext(pool, node.target_off, node.target_len)
+  if trust_flag(node.img_w, 2) {
+    if node.extra_len > 0 {
+      claimed := trust_ext_of(pool, node.extra_off, node.extra_len)
+      if len(claimed) > 0 && len(actual) > 0
+        && !trust_ext_alias(claimed, actual) {
+        p = emit_str(buf, p, " (download name ")
+        p = emit_escaped_slice(EmitArgs{buf:buf, pos:p, pool:pool,
+          off:node.extra_off, count:node.extra_len,
+          preserve_nl:false})
+        p = emit_str(buf, p, ", but address ends .")
+        p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+          pool:actual, off:0, count:len(actual),
+          preserve_nl:false})
+        p = emit_str(buf,
+          p, "; gist opens it here, does not save it)")
+      } else {
+        p = emit_str(buf, p, " (download: ")
+        p = emit_escaped_slice(EmitArgs{buf:buf, pos:p, pool:pool,
+          off:node.extra_off, count:node.extra_len,
+          preserve_nl:false})
+        p = emit_str(buf,
+          p, "; gist opens it here, does not save it)")
+      }
+      page_host := trust_page_host(a.page_url)
+      if len(a.host) > 0 && len(page_host) > 0
+        && !trust_hosts_match(a.host, page_host) {
+        p = emit_str(buf, p,
+          " (download name ignored cross-site in a full browser)")
+      }
+      ret p
+    }
+    claimed2 := trust_text_ext(pool, node.text_off, node.text_len)
+    if len(claimed2) > 0 && len(actual) > 0
+      && !trust_ext_alias(claimed2, actual) {
+      p = emit_str(buf, p, " (download; address ends .")
+      p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+        pool:actual, off:0, count:len(actual),
+        preserve_nl:false})
+      p = emit_str(buf, p, ", not .")
+      p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+        pool:claimed2, off:0, count:len(claimed2),
+        preserve_nl:false})
+      p = emit_str(buf,
+        p, "; gist opens it here, does not save it)")
+    } else {
+      p = emit_str(buf, p,
+        " (download; gist opens it here, does not save it)")
+    }
+    ret p
+  }
+  claimed3 := trust_text_ext(pool, node.text_off, node.text_len)
+  if len(claimed3) > 0 && len(actual) > 0
+    && !trust_ext_alias(claimed3, actual) {
+    p = emit_str(buf, p, " (address ends .")
+    p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+      pool:actual, off:0, count:len(actual),
+      preserve_nl:false})
+    p = emit_str(buf, p, ", not .")
+    p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+      pool:claimed3, off:0, count:len(claimed3),
+      preserve_nl:false})
+    p = emit_str(buf, p, ")")
+  }
+  ret p
+}
+
+// Ping honesty: <a ping="..."> (or <area ping>) makes a
+// full browser POST to each listed address when the link
+// is followed -- click tracking the reader never sees.
+// gist follows the link and sends no ping, said in words
+// with the first real host (userinfo stripped) and a
+// count of any further ping addresses. Non-web ping
+// addresses are ignored by full browsers too, so they
+// are not counted.
+fn emit_ping_trust(a: TrustArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  node := a.node
+  if node.ping_len == 0 { ret p }
+  pool := a.doc.text_pool
+  count := 0
+  first_host := ""
+  i := 0
+  for i < node.ping_len {
+    for i < node.ping_len && pool[node.ping_off + i] <= 32 { i += 1 }
+    if i >= node.ping_len { break }
+    j := i
+    for j < node.ping_len && pool[node.ping_off + j] > 32 { j += 1 }
+    t_off := node.ping_off + i
+    t_len := j - i
+    colon := trust_scheme_colon(pool, t_off, t_len)
+    valid := true
+    if colon > 0 {
+      if !trust_scheme_eq(pool, t_off, colon, "http")
+        && !trust_scheme_eq(pool, t_off, colon, "https") {
+        valid = false
+      }
+      if len(trust_host(pool, t_off, t_len, colon)) == 0 {
+        valid = false
+      }
+    }
+    if valid {
+      count += 1
+      if count == 1 {
+        first_host = trust_effective_host(HostArgs{doc:a.doc,
+          page_url:a.page_url, off:t_off, count:t_len})
+      }
+    }
+    i = j
+  }
+  if count == 0 { ret p }
+  if count == 1 {
+    p = emit_str(buf, p, " (click tracking ping")
+  } else {
+    p = emit_str(buf, p, " (click tracking pings")
+  }
+  if len(first_host) > 0 {
+    p = emit_str(buf, p, " to ")
+    p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+      pool:first_host, off:0, count:len(first_host),
+      preserve_nl:false})
+  }
+  if count > 1 {
+    p = emit_str(buf, p, " +")
+    p = emit_int(buf, p, count - 1)
+    p = emit_str(buf, p, " more")
+  }
+  if count == 1 {
+    p = emit_str(buf,
+      p, " in a full browser; gist does not send it)")
+  } else {
+    p = emit_str(buf,
+      p, " in a full browser; gist does not send them)")
+  }
+  ret p
+}
+
+// Link type honesty: <a type="application/pdf"> is an
+// advisory MIME claim about the target. When it names a
+// known format and the address itself ends in a
+// different known extension, that contradiction is said
+// in words -- a "PDF" that is really an .exe must not
+// read as a PDF. A matching type, an unknown/generic
+// type (application/octet-stream), or an extensionless
+// address (the server may still serve that type) stays
+// unlabelled: only a positive mismatch is claimed.
+fn emit_type_trust(a: TrustArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  node := a.node
+  if node.type_len == 0 { ret p }
+  pool := a.doc.text_pool
+  actual := trust_url_ext(pool, node.target_off, node.target_len)
+  if len(actual) == 0 || !trust_file_ext_known(actual) { ret p }
+  // Essence only: trim, drop parameters, lowercase.
+  lo := 0
+  hi := node.type_len
+  for lo < hi && pool[node.type_off + lo] <= 32 { lo += 1 }
+  for k in lo..hi {
+    if pool[node.type_off + k] == 59 { hi = k; break }
+  }
+  for hi > lo && pool[node.type_off + hi - 1] <= 32 { hi -= 1 }
+  if hi <= lo || hi - lo > 127 { ret p }
+  mime := alloc(u8, hi - lo)
+  slash := -1
+  for k in lo..hi {
+    c := pool[node.type_off + k]
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c == 47 {
+      if slash >= 0 { ret p }
+      slash = k - lo
+    } else if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+      || c == 45 || c == 46 || c == 43 || c == 95) {
+      ret p
+    }
+    mime[k - lo] = c
+  }
+  if slash <= 0 || slash >= hi - lo - 1 { ret p }
+  mime = sub(mime, 0, hi - lo)
+  // mime=ext,ext entries; only strong format claims.
+  table := "application/pdf=pdf application/zip=zip application/x-zip-compressed=zip application/gzip=gz,tgz application/x-gzip=gz,tgz application/x-tar=tar application/x-bzip2=bz2 application/x-xz=xz application/x-7z-compressed=7z application/vnd.rar=rar application/x-rar-compressed=rar application/msword=doc application/vnd.openxmlformats-officedocument.wordprocessingml.document=docx application/vnd.ms-excel=xls application/vnd.openxmlformats-officedocument.spreadsheetml.sheet=xlsx application/vnd.ms-powerpoint=ppt application/vnd.openxmlformats-officedocument.presentationml.presentation=pptx text/plain=txt,text,md,log text/markdown=md,markdown text/csv=csv application/json=json application/xml=xml text/xml=xml audio/mpeg=mp3 video/mp4=mp4,m4v audio/wav=wav audio/x-wav=wav video/quicktime=mov video/x-msvideo=avi video/x-matroska=mkv video/mpeg=mpg,mpeg audio/ogg=ogg,oga video/ogg=ogv,ogg image/png=png image/jpeg=jpg,jpeg image/gif=gif image/svg+xml=svg image/webp=webp image/tiff=tif,tiff image/x-icon=ico image/vnd.microsoft.icon=ico application/epub+zip=epub application/rtf=rtf application/x-msdownload=exe application/x-msdos-program=exe application/x-msi=msi application/vnd.android.package-archive=apk application/vnd.debian.binary-package=deb application/x-rpm=rpm application/x-apple-diskimage=dmg application/x-iso9660-image=iso,img text/html=html,htm text/css=css text/javascript=js,mjs application/javascript=js,mjs application/wasm=wasm application/java-archive=jar"
+  i := 0
+  for i < len(table) {
+    j := i
+    for j < len(table) && table[j] != 32 { j += 1 }
+    eq := -1
+    for k in i..j {
+      if table[k] == 61 { eq = k; break }
+    }
+    if eq > i && eq - i == len(mime)
+      && trust_contains(table, i, eq - i, mime) {
+      // Claimed format found: match if the address
+      // extension is one of its spellings.
+      k := eq + 1
+      for k < j {
+        e := k
+        for e < j && table[e] != 44 { e += 1 }
+        if e - k == len(actual)
+          && trust_contains(table, k, e - k, actual) {
+          ret p
+        }
+        k = e + 1
+      }
+      p = emit_str(buf, p, " (link type says ")
+      p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+        pool:mime, off:0, count:len(mime),
+        preserve_nl:false})
+      p = emit_str(buf, p, ", but address ends .")
+      p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+        pool:actual, off:0, count:len(actual),
+        preserve_nl:false})
+      p = emit_str(buf, p, ")")
+      ret p
+    }
+    i = j + 1
+  }
+  ret p
+}
+
+// Meta-refresh honesty: the Continue link shows the
+// target verbatim, but a refresh that leaves this site
+// says so in words -- the reader should not have to
+// parse the address to notice the page is handing them
+// to another host (and gist auto-follows a near-zero
+// delay, chain-capped in main). Same-host and plain
+// relative refreshes stay unlabelled; www is the same
+// site, a subdomain is not.
+fn emit_refresh_trust(a: TrustArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  node := a.node
+  if !trust_flag(node.img_w, 32) { ret p }
+  host := trust_effective_host(HostArgs{doc:a.doc,
+    page_url:a.page_url, off:node.target_off,
+    count:node.target_len})
+  if len(host) == 0 { ret p }
+  page_host := trust_page_host(a.page_url)
+  if len(page_host) > 0 && trust_hosts_match(host, page_host) {
+    ret p
+  }
+  if a.doc.refresh_delay >= 0 && a.doc.refresh_delay <= 2 {
+    p = emit_str(buf, p, " (auto-refresh to ")
+  } else {
+    p = emit_str(buf, p, " (refresh to ")
+  }
+  if len(page_host) > 0 {
+    p = emit_str(buf, p, "a different site: ")
+  }
+  p = emit_escaped_slice(EmitArgs{buf:buf, pos:p, pool:host,
+    off:0, count:len(host), preserve_nl:false})
+  p = emit_str(buf, p, ")")
+  ret p
+}
+
+// First email-looking token in a text slice, lowercased,
+// or "" -- for mailto impersonation judging.
+fn trust_text_email(pool: []u8, off: i64, count: i64) -> []u8 {
+  at := -1
+  for k in 0..count {
+    if pool[off + k] == 64 { at = k; break }
+  }
+  if at <= 0 || at + 1 >= count { ret "" }
+  lo := at
+  for lo > 0 {
+    c := pool[off + lo - 1]
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+      || (c >= 48 && c <= 57) || c == 46 || c == 95
+      || c == 45 || c == 43 || c == 37 {
+      lo -= 1
+    } else { break }
+  }
+  hi := at + 1
+  for hi < count {
+    c := pool[off + hi]
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+      || (c >= 48 && c <= 57) || c == 46 || c == 95
+      || c == 45 {
+      hi += 1
+    } else { break }
+  }
+  for hi > at + 1 && pool[off + hi - 1] == 46 { hi -= 1 }
+  if lo >= at || hi <= at + 1 { ret "" }
+  has_dot := false
+  for k in at + 1..hi {
+    if pool[off + k] == 46 { has_dot = true }
+  }
+  if !has_dot { ret "" }
+  out := alloc(u8, hi - lo)
+  for k in lo..hi {
+    c := pool[off + k]
+    if c >= 65 && c <= 90 { c = c + 32 }
+    out[k - lo] = c
+  }
+  ret sub(out, 0, hi - lo)
+}
+
+fn trust_lower_slice(s: []u8) -> []u8 {
+  out := alloc(u8, len(s) + 1)
+  for k in 0..len(s) {
+    c := s[k]
+    if c >= 65 && c <= 90 { c = c + 32 }
+    out[k] = c
+  }
+  ret sub(out, 0, len(s))
+}
+
+// Digits of a slice, in order -- phone numbers compare
+// by digits, punctuation and spacing aside.
+fn trust_digits_only(pool: []u8, off: i64, count: i64) -> []u8 {
+  out := alloc(u8, count + 1)
+  p := 0
+  for k in 0..count {
+    c := pool[off + k]
+    if c >= 48 && c <= 57 {
+      out[p] = c
+      p += 1
+    }
+  }
+  ret sub(out, 0, p)
+}
+
+// Password-form honesty: a password field in a GET
+// form (the default method) would put the password in
+// the address itself in a full browser, and a password
+// field whose action is unencrypted http would send it
+// in the clear. Both are said at the form note; gist
+// submits nothing either way. A POST to https, and a
+// dialog form (never submitted), stay plain.
+fn emit_password_form_trust(a: TrustArgs) -> i64 {
+  buf := a.buf
+  p := a.pos
+  doc := a.doc
+  node := a.node
+  if trust_flag(node.level, 256) { ret p }
+  has_pw2 := form_has_password(doc, node.form_id)
+  has_pay2 := form_has_payment(doc, node.form_id)
+  if !has_pw2 && !has_pay2 { ret p }
+  pool := doc.text_pool
+  is_post := trust_contains(pool, node.text_off,
+    node.text_len, ", POST")
+  if !is_post && has_pw2 {
+    p = emit_str(buf, p,
+      " (password field in a GET form: a full browser would put it in the address; gist submits nothing)")
+  }
+  if !is_post && has_pay2 {
+    p = emit_str(buf, p,
+      " (payment field in a GET form: a full browser would put it in the address; gist submits nothing)")
+  }
+  if action_unencrypted(doc, node.target_off,
+    node.target_len, a.page_url) {
+    if has_pw2 {
+      p = emit_str(buf, p,
+        " (password would be sent unencrypted in a full browser; gist submits nothing)")
+    }
+    if has_pay2 {
+      p = emit_str(buf, p,
+        " (payment would be sent unencrypted in a full browser; gist submits nothing)")
+    }
+  }
+  ret p
+}
+
+// Text-fragment honesty: "#:~:text=hello%20world" asks
+// a full browser to scroll to and highlight quoted text.
+// Gist does not highlight; on the same page it jumps to
+// the block carrying the text (main), across pages the
+// fragment is dropped by resolve_url, so the label says
+// the highlight will not happen rather than letting the
+// reader land at the top wondering. Syntax:
+// text=[prefix-,]start[,end][,-suffix], directives
+// separated by '&'; encoded commas/dashes are content,
+// only literal ones are syntax.
+fn text_fragment_value(pool: []u8, off: i64,
+  count: i64) -> []u8 {
+  // Returns the raw (still encoded) first text= value,
+  // or "" when there is no :~:text= directive. A present
+  // but empty value returns a single NUL byte so callers
+  // can call it malformed instead of absent.
+  hash := -1
+  for k in 0..count {
+    if pool[off + k] == 35 { hash = k; break }
+  }
+  if hash < 0 { ret "" }
+  dir := -1
+  for k in hash + 1..count - 2 {
+    if pool[off + k] == 58 && pool[off + k + 1] == 126
+      && pool[off + k + 2] == 58 {
+      dir = k + 3
+      break
+    }
+  }
+  if dir < 0 { ret "" }
+  i := dir
+  for i < count {
+    j := i
+    for j < count && pool[off + j] != 38 { j += 1 }
+    if j - i >= 5
+      && pool_starts_ci_t(pool, off + i, j - i, "text=") {
+      if j - i == 5 {
+        out := alloc(u8, 1)
+        out[0] = 0
+        ret out
+      }
+      ret sub(pool, off + i + 5, off + j)
+    }
+    i = j + 1
+  }
+  ret ""
+}
+
+// Decoded start term (want_end=false) or end term of the
+// first text= directive, "" when absent/malformed.
+fn text_fragment_term(pool: []u8, off: i64, count: i64,
+  want_end: bool) -> []u8 {
+  val := text_fragment_value(pool, off, count)
+  if len(val) == 0 || (len(val) == 1 && val[0] == 0) {
+    ret ""
+  }
+  parts_off := alloc(i64, 8)
+  parts_len := alloc(i64, 8)
+  n := 0
+  i := 0
+  for i <= len(val) && n < 8 {
+    j := i
+    for j < len(val) && val[j] != 44 { j += 1 }
+    parts_off[n] = i
+    parts_len[n] = j - i
+    n += 1
+    if j >= len(val) { break }
+    i = j + 1
+  }
+  lo := 0
+  hi := n - 1
+  // prefix- is context before the start term.
+  if n > 1 && parts_len[0] > 0
+    && val[parts_off[0] + parts_len[0] - 1] == 45 {
+    lo = 1
+  }
+  // -suffix is context after the end term.
+  if hi > lo && parts_len[hi] > 0
+    && val[parts_off[hi]] == 45 {
+    hi -= 1
+  }
+  if lo > hi { ret "" }
+  pick := lo
+  if want_end {
+    if lo + 1 > hi { ret "" }
+    pick = lo + 1
+  }
+  if parts_len[pick] == 0 { ret "" }
+  ret trust_pct_decode(val, parts_off[pick],
+    parts_len[pick])
+}
+
+// How many text= directives the fragment carries.
+// Browsers highlight every quoted passage; gist jumps
+// to the first only, and says so when there are more.
+fn text_fragment_count(pool: []u8, off: i64,
+  count: i64) -> i64 {
+  hash := -1
+  for k in 0..count {
+    if pool[off + k] == 35 { hash = k; break }
+  }
+  if hash < 0 { ret 0 }
+  dir := -1
+  for k in hash + 1..count - 2 {
+    if pool[off + k] == 58 && pool[off + k + 1] == 126
+      && pool[off + k + 2] == 58 {
+      dir = k + 3
+      break
+    }
+  }
+  if dir < 0 { ret 0 }
+  n := 0
+  i := dir
+  for i < count {
+    j := i
+    for j < count && pool[off + j] != 38 { j += 1 }
+    if j - i >= 5
+      && pool_starts_ci_t(pool, off + i, j - i, "text=") {
+      n += 1
+    }
+    i = j + 1
+  }
+  ret n
+}
+
+// End-term state of the first text= directive: 0 no
+// end term, 1 end term present, 2 end term present but
+// empty (text=start, -- malformed, not a plain jump).
+fn text_fragment_end_state(pool: []u8, off: i64,
+  count: i64) -> i64 {
+  val := text_fragment_value(pool, off, count)
+  if len(val) == 0 || (len(val) == 1 && val[0] == 0) {
+    ret 0
+  }
+  parts_off := alloc(i64, 8)
+  parts_len := alloc(i64, 8)
+  n := 0
+  i := 0
+  for i <= len(val) && n < 8 {
+    j := i
+    for j < len(val) && val[j] != 44 { j += 1 }
+    parts_off[n] = i
+    parts_len[n] = j - i
+    n += 1
+    if j >= len(val) { break }
+    i = j + 1
+  }
+  lo := 0
+  hi := n - 1
+  if n > 1 && parts_len[0] > 0
+    && val[parts_off[0] + parts_len[0] - 1] == 45 {
+    lo = 1
+  }
+  if hi > lo && parts_len[hi] > 0
+    && val[parts_off[hi]] == 45 {
+    hi -= 1
+  }
+  if hi <= lo { ret 0 }
+  if parts_len[lo + 1] == 0 { ret 2 }
+  ret 1
+}
+
+// Case-insensitive find in a pool slice, -1 when absent.
+fn pool_find_ci_t(pool: []u8, off: i64, count: i64,
+  needle: []u8) -> i64 {
+  if len(needle) == 0 { ret 0 }
+  if count < len(needle) { ret -1 }
+  for i in 0..count - len(needle) + 1 {
+    ok := true
+    for j in 0..len(needle) {
+      c := pool[off + i + j]
+      if c >= 65 && c <= 90 { c = c + 32 }
+      d := needle[j]
+      if d >= 65 && d <= 90 { d = d + 32 }
+      if c != d { ok = false }
+    }
+    if ok { ret i }
+  }
+  ret -1
+}
+
+// Same-page range check, matching where the click jump
+// lands (first block carrying the start term): 0 start
+// term not on this page, 1 range complete (or no end
+// term), 2 start found but the end term does not
+// follow it -- the quoted range is not here as quoted.
+fn text_fragment_range_state(doc: GistDoc, term: []u8,
+  end_term: []u8) -> i64 {
+  pool := doc.text_pool
+  for idx in 0..doc.node_count {
+    cand := doc.nodes[idx]
+    pos := pool_find_ci_t(pool, cand.text_off,
+      cand.text_len, term)
+    if pos >= 0 {
+      if len(end_term) == 0 { ret 1 }
+      rest_off := cand.text_off + pos + len(term)
+      rest_len := cand.text_len - pos - len(term)
+      if rest_len >= 0
+        && pool_find_ci_t(pool, rest_off, rest_len,
+          end_term) >= 0 {
+        ret 1
+      }
+      for idx2 in idx + 1..doc.node_count {
+        cand2 := doc.nodes[idx2]
+        if pool_find_ci_t(pool, cand2.text_off,
+          cand2.text_len, end_term) >= 0 {
+          ret 1
+        }
+      }
+      ret 2
+    }
+  }
+  ret 0
+}
+
+// Decoded id part of a fragment ("#sec:~:text=x" ->
+// "sec", "#sec%2D2" -> "sec-2"), "" for no fragment, a
+// bare "#", "#top", or a text-only fragment.
+fn fragment_id_term(pool: []u8, off: i64,
+  count: i64) -> []u8 {
+  hash := -1
+  for k in 0..count {
+    if pool[off + k] == 35 { hash = k; break }
+  }
+  if hash < 0 || hash + 1 >= count { ret "" }
+  end := count
+  for k in hash + 1..count - 2 {
+    if pool[off + k] == 58 && pool[off + k + 1] == 126
+      && pool[off + k + 2] == 58 {
+      end = k
+      break
+    }
+  }
+  if end <= hash + 1 { ret "" }
+  id := trust_pct_decode(pool, off + hash + 1,
+    end - hash - 1)
+  if len(id) == 3
+    && (id[0] == 116 || id[0] == 84)
+    && (id[1] == 111 || id[1] == 79)
+    && (id[2] == 112 || id[2] == 80) {
+    ret ""
+  }
+  ret id
+}
+
+fn emit_text_fragment_trust(a: ActionArgs,
+  same_page: bool) -> i64 {
+  buf := a.buf
+  p := a.pos
+  pool := a.doc.text_pool
+  val := text_fragment_value(pool, a.off, a.count)
+  if len(val) == 0 { ret p }
+  term := text_fragment_term(pool, a.off, a.count, false)
+  if len(term) == 0
+    || text_fragment_end_state(pool, a.off, a.count) == 2 {
+    ret emit_str(buf, p,
+      " (malformed text fragment; gist does not highlight)")
+  }
+  end_term := text_fragment_term(pool, a.off, a.count, true)
+  // Same-page, gist can check the quote against the
+  // page it already has: a start term that is not here,
+  // or a range whose end does not follow its start, is
+  // said instead of promising a jump that will fail.
+  range_state := 1
+  if same_page {
+    range_state = text_fragment_range_state(a.doc, term,
+      end_term)
+  }
+  if same_page && range_state == 0 {
+    p = emit_str(buf, p,
+      " (text fragment: quoted text \\\"")
+  } else {
+    p = emit_str(buf, p, " (text fragment: jumps to \\\"")
+  }
+  show := len(term)
+  if show > 80 { show = 80 }
+  p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+    pool:term, off:0, count:show, preserve_nl:false})
+  if len(term) > 80 { p = emit_str(buf, p, "...") }
+  if len(end_term) > 0 {
+    p = emit_str(buf, p, " ... ")
+    show_end := len(end_term)
+    if show_end > 40 { show_end = 40 }
+    p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+      pool:end_term, off:0, count:show_end,
+      preserve_nl:false})
+    if len(end_term) > 40 { p = emit_str(buf, p, "...") }
+  }
+  p = emit_str(buf, p, "\\\"")
+  if same_page && range_state == 0 {
+    p = emit_str(buf, p, " not found on this page")
+  } else if same_page && range_state == 2 {
+    p = emit_str(buf, p,
+      "; range end not found on this page")
+  } else if !same_page {
+    p = emit_str(buf, p, " after loading")
+  }
+  directives := text_fragment_count(pool, a.off, a.count)
+  if directives > 1 {
+    p = emit_str(buf, p, "; first of ")
+    p = emit_int(buf, p, directives)
+    p = emit_str(buf, p, " quoted passages")
+  }
+  ret emit_str(buf, p, "; gist does not highlight it)")
+}
+
+// A canonical link is the page claiming where its real
+// home is. Same-site (www forgiven) or relative, that
+// is ordinary SEO plumbing and the node is suppressed;
+// cross-host, userinfo-hidden, non-web, or downgrading
+// to http, the claim is reader-relevant and shows.
+fn canonical_suppressed(doc: GistDoc, node: GistNode,
+  page_url: []u8) -> bool {
+  if !trust_flag(node.img_w, 16777216) { ret false }
+  pool := doc.text_pool
+  off := node.target_off
+  count := node.target_len
+  colon := trust_scheme_colon(pool, off, count)
+  if colon > 0
+    && !trust_scheme_eq(pool, off, colon, "http")
+    && !trust_scheme_eq(pool, off, colon, "https") {
+    ret false
+  }
+  if trust_has_userinfo(pool, off, count, colon) {
+    ret false
+  }
+  page_colon := trust_scheme_colon(page_url, 0,
+    len(page_url))
+  page_https := page_colon > 0
+    && trust_scheme_eq(page_url, 0, page_colon, "https")
+  if page_https && colon > 0
+    && trust_scheme_eq(pool, off, colon, "http") {
+    ret false
+  }
+  if page_https && colon < 0 && doc.base_len > 0 {
+    base_colon := trust_scheme_colon(pool, doc.base_off,
+      doc.base_len)
+    if base_colon > 0
+      && trust_scheme_eq(pool, doc.base_off, base_colon,
+        "http") {
+      start := 0
+      for start < count && pool[off + start] <= 32 {
+        start += 1
+      }
+      proto_rel := start + 1 < count
+        && (pool[off + start] == 47
+          || pool[off + start] == 92)
+        && (pool[off + start + 1] == 47
+          || pool[off + start + 1] == 92)
+      if !proto_rel { ret false }
+    }
+  }
+  host := trust_effective_host(HostArgs{doc:doc,
+    page_url:page_url, off:off, count:count})
+  if len(host) == 0 { ret true }
+  page_host := trust_page_host(page_url)
+  if len(page_host) == 0 { ret false }
+  ret trust_hosts_match(host, page_host)
+}
+
+fn emit_link_trust(a: TrustArgs) -> i64 {
+  buf := a.buf
+  doc := a.doc
+  node := a.node
+  page_url := a.page_url
+  p := a.pos
+  pool := doc.text_pool
+  off := node.target_off
+  count := node.target_len
+  start := 0
+  for start < count && pool[off + start] <= 32 { start += 1 }
+  if start < count && pool[off + start] == 35 && count - start >= 1 {
+    // Same-page fragment: jumpable only if a node carries
+    // that id in aux (percent-decoded, as the click does);
+    // say so when it does not.
+    frag := alloc(u8, count)
+    fp := 0
+    fi := start + 1
+    for fi < count {
+      // A :~: directive is not part of the id.
+      if pool[off + fi] == 58 && fi + 2 < count
+        && pool[off + fi + 1] == 126
+        && pool[off + fi + 2] == 58 { break }
+      if pool[off + fi] == 37 && fi + 2 < count
+        && trust_hex(pool[off + fi + 1]) >= 0
+        && trust_hex(pool[off + fi + 2]) >= 0 {
+        frag[fp] = u8(trust_hex(pool[off + fi + 1]) * 16 + trust_hex(pool[off + fi + 2]))
+        fp += 1
+        fi += 3
+        continue
+      }
+      frag[fp] = pool[off + fi]
+      fp += 1
+      fi += 1
+    }
+    // "#" and "#top" are the top of the page in every
+    // browser, id or no id -- never a missing section.
+    found := fp == 0
+    if fp == 3
+      && (frag[0] == 116 || frag[0] == 84)
+      && (frag[1] == 111 || frag[1] == 79)
+      && (frag[2] == 112 || frag[2] == 80) {
+      found = true
+    }
+    for idx in 0..doc.node_count {
+      cand := doc.nodes[idx]
+      if cand.aux_len == fp {
+        same := true
+        for k in 0..fp {
+          if pool[cand.aux_off + k] != frag[k] { same = false }
+        }
+        if same { found = true }
+      }
+    }
+    has_text_frag := len(text_fragment_value(pool, off,
+      count)) > 0
+    if !found && !has_text_frag {
+      p = emit_str(buf, p, " (no such section)")
+    }
+    p = emit_text_fragment_trust(ActionArgs{buf:buf, pos:p,
+      doc:doc, off:off, count:count, page_url:page_url},
+      true)
+    p = emit_sensitive_param_trust(ActionArgs{buf:buf, pos:p,
+      doc:doc, off:off, count:count, page_url:page_url})
+    p = emit_rel_trust(buf, p, node.img_w, true)
+    p = emit_hreflang_trust(buf, p, node.img_w)
+    p = emit_ping_trust(TrustArgs{buf:buf, pos:p, doc:doc,
+      node:node, page_url:page_url})
+    if trust_flag(node.img_w, 1073741824) {
+      p = emit_str(buf, p,
+        " (attribution reporting in a full browser; gist does not register it)")
+    }
+    p = emit_new_window_link(buf, p, node.img_w)
+    ret p
+  }
+  colon := trust_scheme_colon(pool, off, count)
+  if colon > 0 {
+    if trust_scheme_eq(pool, off, colon, "mailto")
+      || trust_scheme_eq(pool, off, colon, "tel")
+      || trust_scheme_eq(pool, off, colon, "sms") {
+      addr := alloc(u8, count + 1)
+      ap := 0
+      for k in colon + 1..count {
+        c := pool[off + k]
+        if c == 63 { break }
+        if c == 9 || c == 10 || c == 13 { continue }
+        addr[ap] = c
+        ap += 1
+      }
+      a_start := 0
+      for a_start < ap && addr[a_start] <= 32 { a_start += 1 }
+      for ap > a_start && addr[ap - 1] <= 32 { ap -= 1 }
+      shown := trust_pct_decode(addr, a_start, ap - a_start)
+      if len(shown) > 0 {
+        // Impersonation: the text names a different
+        // email address / phone number than the link
+        // really carries -- said in words, like a
+        // host-impersonating web link.
+        impersonates := false
+        if trust_scheme_eq(pool, off, colon, "mailto") {
+          cand := trust_text_email(pool, node.text_off,
+            node.text_len)
+          if len(cand) > 0
+            && !trust_contains(shown, 0, len(shown), ",")
+            && !trust_word_in_list(
+              trust_lower_slice(shown), cand, 0, len(cand)) {
+            impersonates = true
+          }
+        } else {
+          text_digits := trust_digits_only(pool,
+            node.text_off, node.text_len)
+          addr_digits := trust_digits_only(shown, 0,
+            len(shown))
+          if len(text_digits) >= 7
+            && len(addr_digits) >= 7
+            && !trust_word_in_list(addr_digits,
+              text_digits, 0, len(text_digits)) {
+            impersonates = true
+          }
+        }
+        if impersonates {
+          if trust_scheme_eq(pool, off, colon, "mailto") {
+            p = emit_str(buf, p, " (address is ")
+          } else {
+            p = emit_str(buf, p, " (number is ")
+          }
+          p = emit_escaped_slice(EmitArgs{buf:buf, pos:p, pool:shown, off:0, count:len(shown), preserve_nl:false})
+          p = emit_str(buf, p, ", not the one in the text)")
+        } else if !trust_contains(pool, node.text_off,
+          node.text_len, shown) {
+          p = emit_str(buf, p, " (")
+          p = emit_escaped_slice(EmitArgs{buf:buf, pos:p, pool:shown, off:0, count:len(shown), preserve_nl:false})
+          p = emit_str(buf, p, ")")
+        }
+      }
+      ret emit_rel_trust(buf, p, node.img_w, false)
+    }
+    if trust_scheme_eq(pool, off, colon, "javascript")
+      || trust_scheme_eq(pool, off, colon, "vbscript") {
+      ret emit_str(buf, p, " (script link, not followed)")
+    }
+    if !trust_scheme_eq(pool, off, colon, "http")
+      && !trust_scheme_eq(pool, off, colon, "https") {
+      ret emit_str(buf, p, " (not a web link)")
+    }
+    if len(trust_host(pool, off, count, colon)) == 0 {
+      // "https:example.com" — no authority to trust.
+      ret emit_str(buf, p, " (not a web link)")
+    }
+  }
+  // Relative target: judge impersonating text against
+  // the <base> host when declared, else the page host.
+  host := trust_effective_host(HostArgs{doc:doc,
+    page_url:page_url, off:off, count:count})
+  if len(host) > 0 {
+    cand := trust_text_host(pool, node.text_off, node.text_len)
+    if trust_has_userinfo(pool, off, count, colon)
+      || (len(cand) > 0 && !trust_hosts_match(cand, host)) {
+      p = emit_str(buf, p, " (goes to ")
+      p = emit_escaped_slice(EmitArgs{buf:buf, pos:p, pool:host, off:0, count:len(host), preserve_nl:false})
+      p = emit_str(buf, p, ")")
+    }
+  }
+  if trust_flag(node.img_w, 16777216) && len(host) > 0 {
+    page_host3 := trust_page_host(page_url)
+    if len(page_host3) == 0
+      || !trust_hosts_match(host, page_host3) {
+      p = emit_str(buf, p,
+        " (page claims its real home is on ")
+      p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+        pool:host, off:0, count:len(host),
+        preserve_nl:false})
+      p = emit_str(buf, p, ")")
+    }
+  }
+  p = emit_rel_trust(buf, p, node.img_w, true)
+  p = emit_downgrade_trust(ActionArgs{buf:buf, pos:p, doc:doc,
+    off:off, count:count, page_url:page_url})
+  p = emit_host_shape_trust(ShapeArgs{buf:buf, pos:p, doc:doc,
+    node:node, host:host, page_url:page_url})
+  p = emit_shortener_trust(ShortArgs{buf:buf, pos:p,
+    host:host, lead:" (link shortener ",
+    tail:"; real destination hidden)"})
+  p = emit_port_trust(ActionArgs{buf:buf, pos:p, doc:doc,
+    off:off, count:count, page_url:page_url})
+  p = emit_hreflang_trust(buf, p, node.img_w)
+  p = emit_tracking_trust(ActionArgs{buf:buf, pos:p, doc:doc,
+    off:off, count:count, page_url:page_url})
+  p = emit_redirect_param_trust(ActionArgs{buf:buf, pos:p,
+    doc:doc, off:off, count:count, page_url:page_url})
+  p = emit_sensitive_param_trust(ActionArgs{buf:buf, pos:p,
+    doc:doc, off:off, count:count, page_url:page_url})
+  p = emit_download_trust(DlArgs{buf:buf, pos:p, doc:doc,
+    node:node, host:host, page_url:page_url})
+  p = emit_type_trust(TrustArgs{buf:buf, pos:p, doc:doc,
+    node:node, page_url:page_url})
+  p = emit_ping_trust(TrustArgs{buf:buf, pos:p, doc:doc,
+    node:node, page_url:page_url})
+  if trust_flag(node.img_w, 1073741824) {
+    p = emit_str(buf, p,
+      " (attribution reporting in a full browser; gist does not register it)")
+  }
+  p = emit_refresh_trust(TrustArgs{buf:buf, pos:p, doc:doc,
+    node:node, page_url:page_url})
+  p = emit_text_fragment_trust(ActionArgs{buf:buf, pos:p,
+    doc:doc, off:off, count:count, page_url:page_url},
+    false)
+  // referrerpolicy=unsafe-url leaks the full page
+  // address (query included) to a cross-host
+  // destination in a full browser; gist sends none.
+  if trust_flag(node.img_w, 8388608) && len(host) > 0 {
+    page_host2 := trust_page_host(page_url)
+    if len(page_host2) == 0
+      || !trust_hosts_match(host, page_host2) {
+      p = emit_str(buf, p,
+        " (sends the full page address as referrer in a full browser; gist sends no referrer)")
+    }
+  }
+  p = emit_new_window_link(buf, p, node.img_w)
+  ret p
+}
+
 fn link_hash(pool: []u8, off: i64, count: i64) -> i64 {
   h := 1469598103934665603
   for i in 0..count {
@@ -200,6 +3032,104 @@ fn link_hash(pool: []u8, off: i64, count: i64) -> i64 {
 fn is_visited(visited: []i64, h: i64) -> bool {
   for i in 0..len(visited) {
     if visited[i] == h { ret true }
+  }
+  ret false
+}
+
+// Read-only form state suffix: required *, readonly and
+// disabled said in words (flags in the level hundreds:
+// +200 disabled, +400 readonly, +800 required).
+fn emit_form_suffix(buf: []u8, pos: i64, level: i64) -> i64 {
+  p := pos
+  if (level / 800) - (level / 1600) * 2 == 1 {
+    p = emit_str(buf, p, " *")
+  }
+  if (level / 400) - (level / 800) * 2 == 1 {
+    p = emit_str(buf, p, " (read-only)")
+  }
+  if (level / 200) - (level / 400) * 2 == 1 {
+    p = emit_str(buf, p, " (disabled)")
+  }
+  ret p
+}
+// form= association honesty: a control that belongs to
+// a form it is not nested in says which form (by its
+// action), and a control whose form= names no form on
+// the page says it is part of no form -- an ownerless
+// submit sends nothing in a full browser.
+fn emit_form_assoc_trust(doc: GistDoc, node: GistNode,
+  buf: []u8, pos: i64) -> i64 {
+  p := pos
+  if (node.level / 3200) - (node.level / 6400) * 2 == 1 {
+    ret emit_str(buf, p,
+      " (form= names no form on this page; not part of any form in a full browser)")
+  }
+  if (node.level / 1600) - (node.level / 3200) * 2 == 1 {
+    note_idx := form_note_idx(doc, node.form_id)
+    if note_idx >= 0
+      && trimmed_len(doc.text_pool,
+        doc.nodes[note_idx].target_off,
+        doc.nodes[note_idx].target_len) > 0 {
+      p = emit_str(buf, p, " (belongs to form: ")
+      p = emit_escaped_slice(EmitArgs{buf:buf, pos:p,
+        pool:doc.text_pool,
+        off:doc.nodes[note_idx].target_off,
+        count:doc.nodes[note_idx].target_len,
+        preserve_nl:false})
+      ret emit_str(buf, p, ")")
+    }
+    ret emit_str(buf, p,
+      " (belongs to a form elsewhere on this page)")
+  }
+  ret p
+}
+
+fn form_disabled(level: i64) -> bool {
+  ret (level / 200) - (level / 400) * 2 == 1
+}
+
+// Linked-card group: form_id < 0 (see finish_anchor). The
+// whole group emits inside one card whose id is the group's
+// first link, so padding/gaps/image/body/heading all follow
+// the same href; nested interactive nodes are not members
+// and split the card in the scene, honestly.
+fn is_card_member(node: GistNode) -> bool {
+  if node.form_id >= 0 { ret false }
+  match node.kind {
+    Link => { ret true }
+    Image => { ret true }
+    Rule => { ret true }
+    Heading => {} Paragraph => {} Code => {} Input => {}
+    Button => {} ListItem => {} Quote => {} TableRow => {}
+    Media => {}
+  }
+  ret false
+}
+fn card_first_link(doc: GistDoc, group: i64) -> i64 {
+  for idx in 0..doc.node_count {
+    node := doc.nodes[idx]
+    if node.form_id == group {
+      match node.kind {
+        Link => { ret idx }
+        Heading => {} Paragraph => {} Code => {} Input => {}
+        Button => {} ListItem => {} Quote => {} Rule => {}
+        TableRow => {} Image => {} Media => {}
+      }
+    }
+  }
+  ret -1
+}
+fn card_has_heading(doc: GistDoc, group: i64) -> bool {
+  for idx in 0..doc.node_count {
+    node := doc.nodes[idx]
+    if node.form_id == group && node.level >= 1 && node.level <= 6 {
+      match node.kind {
+        Link => { ret true }
+        Heading => {} Paragraph => {} Code => {} Input => {}
+        Button => {} ListItem => {} Quote => {} Rule => {}
+        TableRow => {} Image => {} Media => {}
+      }
+    }
   }
   ret false
 }
@@ -270,9 +3200,18 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
   if budget < 80 { budget = 80 }
   used := 0
   emitted := 0
+  in_card := 0
+  card_indented := false
+  hover_group := 0
+  if view.hover_idx >= 0 && view.hover_idx < doc.node_count {
+    hover_group = doc.nodes[view.hover_idx].form_id
+    if hover_group > 0 { hover_group = 0 }
+  }
   for idx in start..doc.node_count {
     if p > 1000000 { break }
     node := doc.nodes[idx]
+    if canonical_suppressed(doc, node,
+      sub(url_buf, 0, url_len)) { continue }
     tlen := trimmed_len(doc.text_pool, node.text_off, node.text_len)
     if tlen == 0 {
       keep := false
@@ -296,11 +3235,56 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
       if !keep { continue }
     }
     est := block_est_h(doc, idx, content_w)
+    member := is_card_member(node)
+    if member && in_card != node.form_id { est += 20 }
     if emitted > 0 && used + est > budget {
+      if in_card != 0 {
+        p = emit_str(out, p, "          }\n")
+        if card_indented { p = emit_str(out, p, "            }\n          }\n") }
+        in_card = 0
+        card_indented = false
+      }
       break
     }
     used += est
     emitted += 1
+    if member && in_card != node.form_id {
+      if in_card != 0 {
+        p = emit_str(out, p, "          }\n")
+        if card_indented { p = emit_str(out, p, "            }\n          }\n") }
+        card_indented = false
+      }
+      in_card = node.form_id
+      // A card inside a details/dialog/srcdoc group is
+      // indented as one container, not member by member.
+      if indent_px(node.indent) > 0 {
+        card_indented = true
+        p = emit_str(out, p, "          row gap=1 {\n            spacer w=")
+        p = emit_int(out, p, indent_px(node.indent))
+        p = emit_str(out, p, "\n            col grow=1 align=stretch {\n")
+      }
+      p = emit_str(out, p, "          card pad=2")
+      first_link := card_first_link(doc, in_card)
+      if first_link >= 0 {
+        p = emit_str(out, p, " id=link_")
+        p = emit_int(out, p, first_link)
+      }
+      p = emit_str(out, p, " {\n")
+    } else if !member && in_card != 0 {
+      p = emit_str(out, p, "          }\n")
+      if card_indented { p = emit_str(out, p, "            }\n          }\n") }
+      in_card = 0
+      card_indented = false
+    }
+    // Grouped content (details/dialog/srcdoc) sits in an
+    // indented row under its marker; card members ride
+    // their container's indent instead.
+    wrap_indent := !member && indent_px(node.indent) > 0
+    if wrap_indent {
+      p = emit_str(out, p, "          row gap=1 {\n            spacer w=")
+      p = emit_int(out, p, indent_px(node.indent))
+      p = emit_str(out, p, "\n            col grow=1 align=stretch {\n")
+    }
     match node.kind {
       Heading => {
         if node.level <= 1 {
@@ -321,13 +3305,127 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         }
       }
       Paragraph => {
-        if node.level - (node.level / 2) * 2 == 1 {
+        if (node.level / 64) - (node.level / 128) * 2 == 1 {
+          // <dd>: indented definition under its bold <dt>;
+          // strong/em bits inside it still style the text.
+          p = emit_str(out, p, "          row gap=1 {\n")
+          p = emit_str(out, p, "            spacer w=36\n")
+          p = emit_str(out, p, "            label \"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          if node.level - (node.level / 2) * 2 == 1 {
+            p = emit_str(out, p, "\" bold grow=1 align=start\n          }\n")
+          } else if (node.level / 2) - (node.level / 4) * 2 == 1 {
+            p = emit_str(out, p, "\" dim grow=1 align=start\n          }\n")
+          } else {
+            p = emit_str(out, p, "\" grow=1 align=start\n          }\n")
+          }
+        } else if (node.level / 512)
+            - (node.level / 1024) * 2 == 1 {
+          // Popover / hidden=until-found / inert marker:
+          // bold blue heading-ish line, text composed by
+          // the parser; main answers the click.
+          p = emit_str(out, p, "          label \"")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          if node.level == 513 {
+            p = emit_str(out, p, "\" id=hidden_")
+          } else if node.level == 514 {
+            p = emit_str(out, p, "\" id=inert_")
+          } else if node.level == 515 {
+            p = emit_str(out, p, "\" id=clickable_")
+          } else if node.level == 519 {
+            p = emit_str(out, p, "\" id=noscript_")
+          } else if node.level == 520 {
+            p = emit_str(out, p, "\" id=shadow_")
+          } else if node.level == 518 {
+            p = emit_str(out, p, "\" id=draggable_")
+          } else if node.level == 516
+            || node.level == 517 {
+            p = emit_str(out, p, "\" id=editable_")
+          } else {
+            p = emit_str(out, p, "\" id=popover_")
+          }
+          p = emit_int(out, p, idx)
+          p = emit_str(out, p, " bold primary align=start\n")
+        } else if (node.level / 16) - (node.level / 32) * 2 == 1 {
+          // <dialog> marker: bold blue heading-ish line,
+          // id=dialog_N (main answers "shown inline");
+          // content follows as ordinary blocks either way,
+          // a dialog closed in the source is marked.
+          p = emit_str(out, p, "          label \"Dialog: ")
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          if (node.level / 32) - (node.level / 64) * 2 == 0 {
+            p = emit_str(out, p, " (closed)")
+          }
+          p = emit_str(out, p, "\" id=dialog_")
+          p = emit_int(out, p, idx)
+          p = emit_str(out, p, " bold primary align=start\n")
+        } else if (node.level / 4) - (node.level / 8) * 2 == 1 {
+          // <summary>: heading-ish, clickable-looking (blue,
+          // bold, id=details_N; main answers the click with
+          // "shown expanded" -- there is no toggle, the
+          // content below is always shown). Collapsed in the
+          // source is marked, open is plain.
+          if (node.level / 8) - (node.level / 16) * 2 == 1 {
+            p = emit_str(out, p, "          label \"v ")
+          } else {
+            p = emit_str(out, p, "          label \"> ")
+          }
+          p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          if (node.level / 8) - (node.level / 16) * 2 == 0 {
+            p = emit_str(out, p, " (collapsed)")
+          }
+          p = emit_str(out, p, "\" id=details_")
+          p = emit_int(out, p, idx)
+          p = emit_str(out, p, " bold primary align=start\n")
+        } else if node.level - (node.level / 2) * 2 == 1 {
           p = emit_str(out, p, "          label \"")
           p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
           p = emit_str(out, p, "\" bold align=start\n")
         } else if node.level >= 2 {
           p = emit_str(out, p, "          label \"")
           p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+          if trust_flag(node.level, 128)
+            && !trust_flag(node.level, 256) {
+            // Form note: judge the action (target) and a
+            // new-window form target, in words.
+            if trimmed_len(doc.text_pool, node.target_off,
+              node.target_len) == 0 {
+              p = emit_str(out, p, " (this page)")
+            } else {
+              p = emit_action_trust(ActionArgs{buf:out, pos:p,
+                doc:doc, off:node.target_off,
+                count:node.target_len,
+                page_url:sub(url_buf, 0, url_len)})
+            }
+            if trust_flag(node.img_w, 1) {
+              p = emit_str(out, p,
+                " (would open a new window in a full browser)")
+            }
+            p = emit_form_enctype_trust(TrustArgs{buf:out,
+              pos:p, doc:doc, node:node,
+              page_url:sub(url_buf, 0, url_len)})
+            p = emit_password_form_trust(TrustArgs{buf:out,
+              pos:p, doc:doc, node:node,
+              page_url:sub(url_buf, 0, url_len)})
+            p = emit_novalidate_trust(TrustArgs{buf:out,
+              pos:p, doc:doc, node:node,
+              page_url:sub(url_buf, 0, url_len)})
+            if trust_flag(node.img_w, 4096)
+              && node.extra_len > 0 {
+              p = emit_str(out, p,
+                " (page asks for fields in ")
+              p = emit_escaped_slice(EmitArgs{buf:out,
+                pos:p, pool:doc.text_pool,
+                off:node.extra_off, count:node.extra_len,
+                preserve_nl:false})
+              p = emit_str(out, p,
+                " encoding in a full browser; gist submits nothing)")
+            }
+            if trust_flag(node.img_w, 8192) {
+              p = emit_str(out, p,
+                " (page asks browsers not to autofill this form; gist stores nothing)")
+            }
+          }
           p = emit_str(out, p, "\" dim align=start\n")
         } else {
           p = emit_str(out, p, "          label \"")
@@ -343,6 +3441,9 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
       Link => {
         // Level 1..6 = linked heading: heading widget (h1/h2)
         // or bold label (h3..h6), still id=link_ clickable.
+        // Level 7/8/9 = card body/meta/bold body inside the
+        // card container; heading style + blue + " >" is the
+        // link affordance, body wraps like a paragraph.
         if node.level == 1 || node.level == 2 {
           p = emit_str(out, p, "          heading \"")
         } else {
@@ -353,10 +3454,35 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         } else {
           p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
         }
+        p = emit_link_trust(TrustArgs{buf:out, pos:p, doc:doc, node:node, page_url:sub(url_buf, 0, url_len)})
+        if node.form_id < 0 && node.level >= 1 && node.level <= 6 {
+          p = emit_str(out, p, " >")
+        }
         p = emit_str(out, p, "\" id=link_")
         p = emit_int(out, p, idx)
-        if node.level >= 1 && node.level <= 6 {
-          if idx == view.hover_idx {
+        group_hover := idx == view.hover_idx
+          || (node.form_id < 0 && node.form_id == hover_group)
+        if node.level >= 7 {
+          if is_visited(view.visited, link_hash(doc.text_pool, node.target_off, node.target_len)) {
+            p = emit_str(out, p, " dim align=start\n")
+          } else if node.level == 8 {
+            p = emit_str(out, p, " dim align=start\n")
+          } else if node.level == 9 {
+            if card_has_heading(doc, node.form_id) {
+              p = emit_str(out, p, " bold align=start\n")
+            } else {
+              p = emit_str(out, p, " bold primary align=start\n")
+            }
+          } else if group_hover {
+            p = emit_str(out, p, " bold align=start\n")
+          } else if !card_has_heading(doc, node.form_id) {
+            // Body-only card: body itself is the affordance.
+            p = emit_str(out, p, " primary align=start\n")
+          } else {
+            p = emit_str(out, p, " align=start\n")
+          }
+        } else if node.level >= 1 && node.level <= 6 {
+          if group_hover {
             p = emit_str(out, p, " bold align=start\n")
           } else if is_visited(view.visited, link_hash(doc.text_pool, node.target_off, node.target_len)) {
             p = emit_str(out, p, " dim align=start\n")
@@ -378,17 +3504,33 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         num := node.level - depth * 1000
         p = emit_str(out, p, "          row gap=1 {\n")
         if depth > 0 {
+          // Cap the visual depth: a 20-deep list still
+          // leaves a readable measure.
+          vis_depth := depth
+          if vis_depth > 8 { vis_depth = 8 }
           p = emit_str(out, p, "            spacer w=")
-          p = emit_int(out, p, depth * 18)
+          p = emit_int(out, p, vis_depth * 18)
           p = emit_str(out, p, "\n")
         }
-        if num > 0 {
-          p = emit_str(out, p, "            label \"")
-          p = emit_int(out, p, num)
-          p = emit_str(out, p, ".\" dim w=30 align=start\n")
-        } else {
-          p = emit_str(out, p, "            label \"-\" primary w=30 align=start\n")
+        mkind2 := node.img_h
+        mval2 := node.img_w
+        if mkind2 == 0 && num > 0 {
+          mkind2 = 1
+          mval2 = num
         }
+        p = emit_str(out, p, "            label \"")
+        mstart := p
+        p = list_marker_to_buf(out, p, mval2, mkind2)
+        mlen2 := p - mstart
+        mw2 := 30
+        if mlen2 > 3 { mw2 = mlen2 * 8 + 6 }
+        if mkind2 > 0 {
+          p = emit_str(out, p, "\" dim w=")
+        } else {
+          p = emit_str(out, p, "\" primary w=")
+        }
+        p = emit_int(out, p, mw2)
+        p = emit_str(out, p, " align=start\n")
         p = emit_str(out, p, "            label \"")
         p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
         p = emit_str(out, p, "\" grow=1 align=start\n          }\n")
@@ -404,17 +3546,22 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         p = emit_str(out, p, "          divider h=1\n")
       }
       TableRow => {
+        // Header (thead/all-th) bold blue, body plain --
+        // data is essence, not dim chrome -- footer dim.
         p = emit_str(out, p, "          label \"")
         p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
         if node.level == 1 {
-          p = emit_str(out, p, "\" bold align=start\n")
-        } else {
+          p = emit_str(out, p, "\" bold primary align=start\n")
+        } else if node.level == 2 {
           p = emit_str(out, p, "\" dim align=start\n")
+        } else {
+          p = emit_str(out, p, "\" align=start\n")
         }
       }
       Image => {
+        page_url_img := sub(url_buf, 0, url_len)
         if doc.img_path_off[idx] >= 0 {
-          packed := img_disp_size(node, doc.img_disp_w[idx], doc.img_disp_h[idx], content_w)
+          packed := img_disp_size(node, doc.img_disp_w[idx], doc.img_disp_h[idx], content_w - indent_px(node.indent))
           dw := packed / 10000
           dh := packed - dw * 10000
           p = emit_str(out, p, "          image \"")
@@ -425,11 +3572,55 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
           p = emit_int(out, p, dw)
           p = emit_str(out, p, " h=")
           p = emit_int(out, p, dh)
+          if node.form_id < 0 {
+            fl := card_first_link(doc, node.form_id)
+            if fl >= 0 {
+              p = emit_str(out, p, " id=link_")
+              p = emit_int(out, p, fl)
+            }
+          } else if trust_flag(node.level, 2) {
+            p = emit_str(out, p, " id=in_")
+            p = emit_int(out, p, idx)
+          }
           p = emit_str(out, p, " fit=contain align=start\n")
-          if tlen > 0 {
+          // Caption: alt text, plus any image-source
+          // judgment (shortener/tracking/1x1/http) -- a
+          // judged source gets a caption even with no alt.
+          if tlen > 0
+            || trust_flag(node.level, 16)
+            || trust_flag(node.level, 32)
+            || image_src_judgment(doc, node, page_url_img) > 0 {
             p = emit_str(out, p, "          label \"")
-            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
-            p = emit_str(out, p, "\" dim align=start\n")
+            if tlen > 0 {
+              p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
+            }
+            p = emit_image_src_trust(ImgTrustArgs{buf:out,
+              pos:p, doc:doc, node:node,
+              page_url:page_url_img, lead_space:tlen > 0})
+            if trust_flag(node.level, 16) {
+              p = emit_str(out, p,
+                " (server-side image map: a full browser sends click coordinates; gist follows the link plainly)")
+            }
+            if trust_flag(node.level, 32) {
+              p = emit_str(out, p,
+                " (client-side image map in a full browser; gist shows any areas as plain links)")
+            }
+            if node.form_id < 0 {
+              fl2 := card_first_link(doc, node.form_id)
+              if fl2 >= 0 {
+                p = emit_str(out, p, "\" id=link_")
+                p = emit_int(out, p, fl2)
+                p = emit_str(out, p, " dim align=start\n")
+              } else {
+                p = emit_str(out, p, "\" dim align=start\n")
+              }
+            } else if trust_flag(node.level, 2) {
+              p = emit_str(out, p, "\" id=in_")
+              p = emit_int(out, p, idx)
+              p = emit_str(out, p, " dim align=start\n")
+            } else {
+              p = emit_str(out, p, "\" dim align=start\n")
+            }
           }
         } else {
           p = emit_str(out, p, "          card pad=2 {\n            label \"[image")
@@ -437,12 +3628,38 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
             p = emit_str(out, p, ": ")
             p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
           }
-          p = emit_str(out, p, "]\" dim align=start\n          }\n")
+          p = emit_image_src_trust(ImgTrustArgs{buf:out,
+            pos:p, doc:doc, node:node,
+            page_url:page_url_img, lead_space:true})
+          if trust_flag(node.level, 16) {
+            p = emit_str(out, p,
+              " (server-side image map: a full browser sends click coordinates; gist follows the link plainly)")
+          }
+          if trust_flag(node.level, 32) {
+            p = emit_str(out, p,
+              " (client-side image map in a full browser; gist shows any areas as plain links)")
+          }
+          if node.form_id < 0 {
+            fl3 := card_first_link(doc, node.form_id)
+            if fl3 >= 0 {
+              p = emit_str(out, p, "]\" id=link_")
+              p = emit_int(out, p, fl3)
+              p = emit_str(out, p, " dim align=start\n          }\n")
+            } else {
+              p = emit_str(out, p, "]\" dim align=start\n          }\n")
+            }
+          } else if trust_flag(node.level, 2) {
+            p = emit_str(out, p, "]\" id=in_")
+            p = emit_int(out, p, idx)
+            p = emit_str(out, p, " dim align=start\n          }\n")
+          } else {
+            p = emit_str(out, p, "]\" dim align=start\n          }\n")
+          }
         }
       }
       Media => {
         if doc.img_path_off[idx] >= 0 {
-          packed := img_disp_size(node, doc.img_disp_w[idx], doc.img_disp_h[idx], content_w)
+          packed := img_disp_size(node, doc.img_disp_w[idx], doc.img_disp_h[idx], content_w - indent_px(node.indent))
           dw := packed / 10000
           dh := packed - dw * 10000
           p = emit_str(out, p, "          image \"poster\" src=\"")
@@ -454,7 +3671,9 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
           p = emit_str(out, p, " fit=contain align=start\n")
         }
         p = emit_str(out, p, "          card pad=2 {\n            label \"")
-        if node.level == 1 {
+        media_noun := "audio"
+        if trust_flag(node.level, 1) {
+          media_noun = "video"
           p = emit_str(out, p, "[video] ")
         } else {
           p = emit_str(out, p, "[audio] ")
@@ -464,20 +3683,79 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
           p = emit_str(out, p, " - ")
         }
         p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+        page_url_media := sub(url_buf, 0, url_len)
+        p = emit_src_trust(SrcTrustArgs{buf:out, pos:p,
+          doc:doc, off:node.target_off,
+          count:node.target_len, page_url:page_url_media,
+          flags:src_judgment(SrcJudgeArgs{doc:doc,
+            off:node.target_off, count:node.target_len,
+            page_url:page_url_media, decl_w:0, decl_h:0,
+            rp_unsafe:trust_flag(node.level, 4), attribution:false, credentials:false}),
+          noun:media_noun, lead_space:true})
+        p = emit_src_trust(SrcTrustArgs{buf:out, pos:p,
+          doc:doc, off:node.aux_off, count:node.aux_len,
+          page_url:page_url_media,
+          flags:src_judgment(SrcJudgeArgs{doc:doc,
+            off:node.aux_off, count:node.aux_len,
+            page_url:page_url_media, decl_w:0, decl_h:0,
+            rp_unsafe:trust_flag(node.level, 4), attribution:false, credentials:false}),
+          noun:"poster", lead_space:true})
+        if trust_flag(node.level, 8)
+          && trust_flag(node.level, 32)
+          && trust_flag(node.level, 16) {
+          p = emit_str(out, p,
+            " (autoplays muted and loops in a full browser; gist does not play it)")
+        } else if trust_flag(node.level, 8)
+          && trust_flag(node.level, 32) {
+          p = emit_str(out, p,
+            " (autoplays muted in a full browser; gist does not play it)")
+        } else if trust_flag(node.level, 8)
+          && trust_flag(node.level, 16) {
+          p = emit_str(out, p,
+            " (autoplays and loops in a full browser; gist does not play it)")
+        } else if trust_flag(node.level, 8) {
+          p = emit_str(out, p,
+            " (autoplays in a full browser; gist does not play it)")
+        } else if trust_flag(node.level, 16) {
+          p = emit_str(out, p,
+            " (loops in a full browser; gist does not play it)")
+        }
+        if trust_flag(node.level, 64) {
+          p = emit_str(out, p,
+            " (would preload in a full browser before any click; gist does not preload it)")
+        } else if trust_flag(node.level, 128) {
+          p = emit_str(out, p,
+            " (would preload its metadata in a full browser before any click; gist does not preload it)")
+        }
+        if trust_flag(node.level, 256) {
+          p = emit_str(out, p,
+            " (page asks a full browser to withhold download)")
+        }
+        if trust_flag(node.level, 512) {
+          p = emit_str(out, p,
+            " (picture-in-picture disabled in a full browser)")
+        }
+        if trust_flag(node.level, 1024) {
+          p = emit_str(out, p,
+            " (no play controls in a full browser)")
+        }
         p = emit_str(out, p, "\" id=link_")
         p = emit_int(out, p, idx)
         p = emit_str(out, p, " primary align=start\n          }\n")
       }
       Input => {
-        // Level subtype: 0 text, 1 password, 2/3 checkbox/
-        // radio (+100 checked), 4 submit-like, 5 file,
-        // 6 select, 7 textarea content, 17 textarea empty.
-        if node.level == 2 || node.level == 102
-          || node.level == 3 || node.level == 103 {
+        // Level subtype (base): 0 text value, 8 placeholder/
+        // type-name only (dim), 1 password, 2/3 checkbox/
+        // radio, 4 submit-like, 5 file, 6 select, 7 textarea
+        // content, 17 textarea empty. Hundreds: +100 checked,
+        // +200 disabled, +400 readonly, +800 required.
+        base := node.level - (node.level / 100) * 100
+        checked := (node.level / 100) - (node.level / 200) * 2 == 1
+        if base == 2 || base == 3 {
           p = emit_str(out, p, "          label \"")
-          if node.level == 102 { p = emit_str(out, p, "[x] ") }
-          else if node.level == 2 { p = emit_str(out, p, "[ ] ") }
-          else if node.level == 103 { p = emit_str(out, p, "(*) ") }
+          if base == 2 && checked { p = emit_str(out, p, "[x] ") }
+          else if base == 2 { p = emit_str(out, p, "[ ] ") }
+          else if checked { p = emit_str(out, p, "(*) ") }
           else { p = emit_str(out, p, "( ) ") }
           if tlen > 0 {
             p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
@@ -486,23 +3764,52 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
           } else {
             p = emit_str(out, p, "option")
           }
+          p = emit_form_suffix(out, p, node.level)
+        p = emit_form_assoc_trust(doc, node, out, p)
           p = emit_str(out, p, "\" id=in_")
           p = emit_int(out, p, idx)
-          p = emit_str(out, p, " align=start h=28\n")
-        } else if node.level == 4 || node.level == 5 {
+          if form_disabled(node.level) {
+            p = emit_str(out, p, " dim align=start h=28\n")
+          } else {
+            p = emit_str(out, p, " align=start h=28\n")
+          }
+        } else if base == 4 || base == 5 {
           p = emit_str(out, p, "          button \"")
-          if node.level == 5 { p = emit_str(out, p, "Choose file") }
+          if base == 5 { p = emit_str(out, p, "Choose file") }
           if tlen > 0 {
-            if node.level == 5 { p = emit_str(out, p, ": ") }
+            if base == 5 { p = emit_str(out, p, ": ") }
             p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
-          } else if node.level == 4 {
+          } else if base == 4 {
             p = emit_str(out, p, "Submit")
+          }
+          p = emit_form_suffix(out, p, node.level)
+        p = emit_form_assoc_trust(doc, node, out, p)
+          if base == 4 {
+            p = emit_submit_override(TrustArgs{buf:out, pos:p,
+              doc:doc, node:node,
+              page_url:sub(url_buf, 0, url_len)})
           }
           p = emit_str(out, p, "\" id=btn_")
           p = emit_int(out, p, idx)
-          p = emit_str(out, p, " primary h=36\n")
-        } else if node.level == 7 || node.level == 17 {
+          if form_disabled(node.level) {
+            p = emit_str(out, p, " dim h=36\n")
+          } else {
+            p = emit_str(out, p, " primary h=36\n")
+          }
+        } else if base == 7 || base == 17 {
           p = emit_str(out, p, "          card pad=2 {\n            label \"")
+          // Label prefix when it is not the placeholder text
+          // itself; content stays literal after it.
+          if node.aux_len > 0
+            && !(node.aux_off == node.text_off
+              && node.aux_len == node.text_len) {
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.aux_off, count:node.aux_len, preserve_nl:false})
+            p = emit_str(out, p, ": ")
+          } else if node.aux_len == 0 && node.target_len > 0
+            && base == 7 {
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+            p = emit_str(out, p, ": ")
+          }
           if tlen > 0 {
             p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:true})
           } else if node.target_len > 0 {
@@ -510,24 +3817,33 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
           } else {
             p = emit_str(out, p, "text")
           }
+          p = emit_form_suffix(out, p, node.level)
+        p = emit_form_assoc_trust(doc, node, out, p)
           p = emit_str(out, p, "\" id=in_")
           p = emit_int(out, p, idx)
-          if node.level == 17 {
+          if base == 17 || form_disabled(node.level) {
             p = emit_str(out, p, " dim align=start\n          }\n")
           } else {
             p = emit_str(out, p, " align=start\n          }\n")
           }
         } else {
           p = emit_str(out, p, "          input \"")
-          if node.level == 6 {
-            // Select: "label/name: chosen (N options) v"
-            if node.aux_len > 0 {
-              p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.aux_off, count:node.aux_len, preserve_nl:false})
-              p = emit_str(out, p, ": ")
-            } else if node.target_len > 0 {
-              p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
-              p = emit_str(out, p, ": ")
-            }
+          // "Label: value" (label, else field name/id when
+          // the value alone would not say which field).
+          if node.aux_len > 0
+            && !(node.aux_off == node.text_off
+              && node.aux_len == node.text_len) {
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.aux_off, count:node.aux_len, preserve_nl:false})
+            p = emit_str(out, p, ": ")
+          } else if node.target_len > 0 && (tlen > 0 || base == 6)
+            && !(node.target_off == node.text_off
+              && node.target_len == node.text_len) {
+            p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.target_off, count:node.target_len, preserve_nl:false})
+            p = emit_str(out, p, ": ")
+          }
+          if base == 6 {
+            // Select: chosen + count; a disabled chosen
+            // option is said, not hidden.
             if tlen > 0 {
               p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
             } else {
@@ -536,6 +3852,9 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
             p = emit_str(out, p, " (")
             p = emit_int(out, p, node.img_w)
             p = emit_str(out, p, " options) v")
+            if node.img_h == 1 {
+              p = emit_str(out, p, " (chosen disabled)")
+            }
           } else if tlen > 0 {
             p = emit_escaped_slice(EmitArgs{buf:out, pos:p, pool:doc.text_pool, off:node.text_off, count:node.text_len, preserve_nl:false})
           } else if node.target_len > 0 {
@@ -543,9 +3862,15 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
           } else {
             p = emit_str(out, p, "text")
           }
+          p = emit_form_suffix(out, p, node.level)
+        p = emit_form_assoc_trust(doc, node, out, p)
           p = emit_str(out, p, "\" id=in_")
           p = emit_int(out, p, idx)
-          p = emit_str(out, p, " h=36\n")
+          if base == 8 || form_disabled(node.level) {
+            p = emit_str(out, p, " dim h=36\n")
+          } else {
+            p = emit_str(out, p, " h=36\n")
+          }
         }
       }
       Button => {
@@ -555,13 +3880,31 @@ fn emit_tui(doc: GistDoc, url_buf: []u8, url_len: i64, view: EmitView) -> []u8 {
         } else {
           p = emit_str(out, p, "button")
         }
+        p = emit_form_suffix(out, p, node.level)
+        p = emit_form_assoc_trust(doc, node, out, p)
+        p = emit_submit_override(TrustArgs{buf:out, pos:p,
+          doc:doc, node:node,
+          page_url:sub(url_buf, 0, url_len)})
         p = emit_str(out, p, "\" id=btn_")
         p = emit_int(out, p, idx)
-        p = emit_str(out, p, " primary h=36\n")
+        if form_disabled(node.level) {
+          p = emit_str(out, p, " dim h=36\n")
+        } else {
+          p = emit_str(out, p, " primary h=36\n")
+        }
       }
+    }
+    if wrap_indent {
+      p = emit_str(out, p, "            }\n          }\n")
     }
   }
 
+  if in_card != 0 {
+    p = emit_str(out, p, "          }\n")
+    if card_indented { p = emit_str(out, p, "            }\n          }\n") }
+    in_card = 0
+    card_indented = false
+  }
   p = emit_str(out, p, "        }\n")
   p = emit_str(out, p, "      }\n")
   p = emit_str(out, p, "      }\n")

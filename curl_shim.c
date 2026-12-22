@@ -18,6 +18,20 @@ int64_t gist_http_set_timeout(int64_t seconds) {
     return gist_timeout_s;
 }
 
+// Content-Type of the most recent fetch (final response
+// after redirects), for the parser's charset precedence:
+// BOM > HTTP charset > <meta> > sniffing. Cleared at the
+// start of every fetch so a failed fetch cannot leak the
+// previous page's charset into the next parse.
+static char gist_content_type[256];
+int64_t gist_http_content_type(uint8_t *out, int64_t cap) {
+    if (!out || cap <= 0) return 0;
+    int64_t n = (int64_t)strlen(gist_content_type);
+    if (n > cap) n = cap;
+    memcpy(out, gist_content_type, (size_t)n);
+    return n;
+}
+
 // Monotonic milliseconds for Tok-side fetch budgets.
 int64_t gist_now_ms(void) {
     struct timespec ts;
@@ -67,6 +81,7 @@ int64_t gist_http_fetch_raw(
     int64_t cap
 ) {
     if (!url || !out_buf || cap <= 0) return -1;
+    gist_content_type[0] = '\0';
 
     static int curl_inited = 0;
     if (!curl_inited) {
@@ -94,6 +109,24 @@ int64_t gist_http_fetch_raw(
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
 
+    // Web only, ever: a redirect (or a typed URL) must not
+    // talk gist into file://, ftp://, dict:// etc. The
+    // Tok side already refuses non-web schemes; this is
+    // the same rule at the fetch layer, redirects included.
+#ifdef CURLOPT_PROTOCOLS_STR
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
+                     (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS,
+                     (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+    // TLS verification stays on, said explicitly so a
+    // future edit cannot quietly turn it off.
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+
     // Enable transparent gzip/deflate/br decompression
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 
@@ -115,6 +148,13 @@ int64_t gist_http_fetch_raw(
     CURLcode res = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    // Header of the final response (redirects followed):
+    // charset lives here, e.g. text/html; charset=windows-1251.
+    char *ct = NULL;
+    if (curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &ct) == CURLE_OK && ct) {
+        strncpy(gist_content_type, ct, sizeof(gist_content_type) - 1);
+        gist_content_type[sizeof(gist_content_type) - 1] = '\0';
+    }
     curl_easy_cleanup(curl);
   fprintf(stderr, "gist fetch url=%s res=%d status=%ld len=%lld\n", url, (int)res, status, (long long)sink.len);
 

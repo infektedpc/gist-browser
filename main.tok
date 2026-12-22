@@ -14,6 +14,11 @@ extern fn wl_host_shutdown() -> i64
 
 extern fn gist_http_fetch(url: []u8, post_body: []u8, out_buf: []u8) -> i64
 extern fn gist_http_set_timeout(seconds: i64) -> i64
+// Content-Type header value of the most recent fetch
+// (copied into out_buf, returns its length). Read it right
+// after a page fetch, before image fetches overwrite it:
+// its charset beats any <meta> declaration in the parser.
+extern fn gist_http_content_type(out_buf: []u8) -> i64
 extern fn gist_now_ms() -> i64
 extern fn gist_decode_image(data: []u8, out: []u8, max_w: i64) -> i64
 
@@ -71,6 +76,18 @@ struct BrowserState {
   // Capped so a refresh loop cannot spin forever; any manual
   // navigation resets it.
   refresh_chain: i64,
+  // Decoded text-fragment term to jump to after the
+  // next page loads (len 0 = none). Persistent buffer:
+  // the href it came from dies with the old page.
+  pending_text_buf: []u8,
+  pending_text_len: i64,
+  // Range end term of that text fragment, verified
+  // after landing (len 0 = no end term).
+  pending_end_buf: []u8,
+  pending_end_len: i64,
+  // Same for a cross-page #section id.
+  pending_id_buf: []u8,
+  pending_id_len: i64,
 }
 
 struct CopyArgs { dst: []u8, dst_off: i64, src: []u8, src_off: i64, count: i64 }
@@ -127,6 +144,32 @@ fn eff_base(st: BrowserState) -> []u8 {
   ret sub(st.url_buf, 0, st.url_len)
 }
 
+// Remember a text fragment's quoted term so the
+// navigation cycle can jump to it once the target page
+// has loaded (resolve_url strips the fragment itself).
+fn set_pending_text(st: BrowserState, href: []u8) -> BrowserState {
+  next := st
+  term := text_fragment_term(href, 0, len(href), false)
+  n := len(term)
+  if n > 255 { n = 255 }
+  copy_bytes(CopyArgs{dst:next.pending_text_buf, dst_off:0,
+    src:term, src_off:0, count:n})
+  next.pending_text_len = n
+  end_term := text_fragment_term(href, 0, len(href), true)
+  en := len(end_term)
+  if en > 255 { en = 255 }
+  copy_bytes(CopyArgs{dst:next.pending_end_buf, dst_off:0,
+    src:end_term, src_off:0, count:en})
+  next.pending_end_len = en
+  id := fragment_id_term(href, 0, len(href))
+  m := len(id)
+  if m > 255 { m = 255 }
+  copy_bytes(CopyArgs{dst:next.pending_id_buf, dst_off:0,
+    src:id, src_off:0, count:m})
+  next.pending_id_len = m
+  ret next
+}
+
 // Resolves href against current base (absolute, //host, /path, relative)
 fn apply_href(st: BrowserState, pool: []u8, href_off: i64, href_len: i64) -> BrowserState {
   next := st
@@ -139,6 +182,7 @@ fn apply_href(st: BrowserState, pool: []u8, href_off: i64, href_len: i64) -> Bro
   if n > 511 { n = 511 }
   copy_bytes(CopyArgs{dst:next.url_buf, dst_off:0, src:url, src_off:0, count:n})
   next.url_len = n
+  next = set_pending_text(next, href)
   ret push_history(next)
 }
 
@@ -155,12 +199,34 @@ fn apply_redirect(st: BrowserState, pool: []u8, href_off: i64, href_len: i64) ->
   if n > 511 { n = 511 }
   copy_bytes(CopyArgs{dst:next.url_buf, dst_off:0, src:url, src_off:0, count:n})
   next.url_len = n
+  next = set_pending_text(next, href)
   if next.hist_count > 0 {
     copy_bytes(CopyArgs{dst:next.hist_pool, dst_off:next.hist_idx * 512, src:next.url_buf, src_off:0, count:n})
     next.hist_lens[next.hist_idx] = n
     ret next
   }
   ret push_history(next)
+}
+
+// Judge the URL bar before fetching: bare domain ->
+// https://, bare local host -> http://, non-web scheme
+// or spaced phrase -> refused with a status, no fetch
+// (normalize_typed_url in gist_parse.tok).
+struct TypedResult { st: BrowserState, ok: i64 }
+fn apply_typed_url(st: BrowserState) -> TypedResult {
+  next := st
+  norm := normalize_typed_url(sub(next.url_buf, 0, next.url_len))
+  if len(norm) == 0 || len(norm) > 511 {
+    next = set_status(next,
+      "That is not a web address gist can follow")
+    next.needs_redraw = true
+    ret TypedResult{st:next, ok:0}
+  }
+  copy_bytes(CopyArgs{dst:next.url_buf, dst_off:0, src:norm,
+    src_off:0, count:len(norm)})
+  next.url_len = len(norm)
+  next = set_pending_text(next, norm)
+  ret TypedResult{st:next, ok:1}
 }
 
 fn parse_trailing_int(s: []u8, start: i64) -> i64 {
@@ -181,6 +247,36 @@ fn starts_with(s: []u8, prefix: []u8) -> bool {
     if s[i] != prefix[i] { ret false }
   }
   ret true
+}
+
+fn starts_with_ci(s: []u8, prefix: []u8) -> bool {
+  if len(s) < len(prefix) { ret false }
+  for i in 0..len(prefix) {
+    c := s[i]
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c != prefix[i] { ret false }
+  }
+  ret true
+}
+
+// Scheme test judged as browsers read URLs: leading
+// C0/space skipped, tab/CR/LF inside the scheme ignored,
+// so an obfuscated javascript:/mailto: click gets the
+// honest message its label promised.
+fn scheme_is(s: []u8, name: []u8) -> bool {
+  i := 0
+  for i < len(s) && s[i] <= 32 { i += 1 }
+  j := 0
+  for i < len(s) {
+    c := s[i]
+    if c == 58 { ret j == len(name) }
+    if c <= 32 { i += 1; continue }
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if j >= len(name) || c != name[j] { ret false }
+    j += 1
+    i += 1
+  }
+  ret false
 }
 
 fn str_eq(a: []u8, b: []u8) -> bool {
@@ -254,7 +350,10 @@ fn fetch_images(doc: GistDoc, base: []u8, base_len: i64, start: i64) !io {
     }
     if src_off < 0 || src_len == 0 { continue }
     href := sub(doc.text_pool, src_off, src_off + src_len)
-    url := resolve_url(base, base_len, href)
+    // Mixed content: an http image on an https page is
+    // upgraded to https, never fetched unencrypted.
+    url := upgrade_mixed_image_url(base, base_len,
+      resolve_url(base, base_len, href))
     if len(url) == 0 { doc.img_path_off[idx] = -2; continue }
     // Skip formats stb_image cannot decode (svg/webp/avif,
     // with or without a query string): alt placeholder is
@@ -391,14 +490,24 @@ fn main() !io {
     visited: alloc(i64, 128),
     visited_count: 0,
     refresh_chain: 0,
+    pending_text_buf: alloc(u8, 256),
+    pending_text_len: 0,
+    pending_end_buf: alloc(u8, 256),
+    pending_end_len: 0,
+    pending_id_buf: alloc(u8, 256),
+    pending_id_len: 0,
   }
   st = set_status(st, "Loading...")
 
   start_url := "https://example.com"
   if nargs() > 1 {
-    start_url = arg(1)
+    start_url = normalize_typed_url(arg(1))
+    if len(start_url) == 0 || len(start_url) > 511 {
+      start_url = "https://example.com"
+    }
   }
   st.url_len = copy_bytes(CopyArgs{dst:st.url_buf, dst_off:0, src:start_url, src_off:0, count:len(start_url)})
+  st = set_pending_text(st, start_url)
   st = push_history(st)
 
   if wl_host_init(st.win_w, st.win_h, "Tok Gist Browser\0") < 0 {
@@ -444,7 +553,11 @@ fn main() !io {
       follow_refresh := false
       match res {
         Ok(html) => {
-          active_doc = parse_gist(html)
+          ct_buf := alloc(u8, 256)
+          ct_len := gist_http_content_type(ct_buf)
+          if ct_len < 0 { ct_len = 0 }
+          if ct_len > 256 { ct_len = 256 }
+          active_doc = parse_gist_http(html, sub(ct_buf, 0, ct_len))
           // Honour <base href>: relative links/images resolve
           // against it, not the page URL. Stored in the
           // persistent base_buf (survives arena resets).
@@ -477,15 +590,73 @@ fn main() !io {
             }
           }
           if !follow_refresh {
+            // Cross-page text fragment: jump to the
+            // first block carrying the quoted text.
+            text_status := ""
+            if st.pending_id_len > 0 {
+              id2 := sub(st.pending_id_buf, 0,
+                st.pending_id_len)
+              id_at := -1
+              for idx5 in 0..active_doc.node_count {
+                cand5 := active_doc.nodes[idx5]
+                if cand5.aux_len == len(id2) {
+                  same5 := true
+                  for k5 in 0..len(id2) {
+                    if active_doc.text_pool[cand5.aux_off + k5] != id2[k5] {
+                      same5 = false
+                    }
+                  }
+                  if same5 { id_at = idx5; break }
+                }
+              }
+              if id_at >= 0 {
+                st.scroll_idx = id_at
+                text_status = "Jumped to section"
+                st.pending_text_len = 0
+              } else if st.pending_text_len == 0 {
+                text_status = "No such section on that page"
+              }
+              st.pending_id_len = 0
+            }
+            if st.pending_text_len > 0 {
+              term2 := sub(st.pending_text_buf, 0,
+                st.pending_text_len)
+              found_at := -1
+              for idx4 in 0..active_doc.node_count {
+                cand4 := active_doc.nodes[idx4]
+                if pool_contains_ci(active_doc.text_pool,
+                  cand4.text_off, cand4.text_len, term2) {
+                  found_at = idx4
+                  break
+                }
+              }
+              if found_at >= 0 {
+                st.scroll_idx = found_at
+                if st.pending_end_len > 0
+                  && text_fragment_range_state(active_doc,
+                    term2, sub(st.pending_end_buf, 0,
+                      st.pending_end_len)) == 2 {
+                  text_status = "Jumped to quoted text; range end not found on this page"
+                } else {
+                  text_status = "Jumped to quoted text; no highlight in gist"
+                }
+              } else {
+                text_status = "Quoted text not found on this page"
+              }
+              st.pending_text_len = 0
+              st.pending_end_len = 0
+            }
             eb := eff_base(st)
-            fetch_images(active_doc, eb, len(eb), 0)
+            fetch_images(active_doc, eb, len(eb), st.scroll_idx)
             // Done loading: clear status so the Firefox-style
-            // overlay disappears and the page gets the room.
-            st = set_status(st, "")
+            // overlay disappears and the page gets the room
+            // (a text-fragment verdict stays up instead).
+            st = set_status(st, text_status)
           }
         }
         Err(msg) => {
           st.base_len = 0
+          st.pending_text_len = 0
           active_doc = parse_gist("<h1>Fetch Error</h1><p>Unable to load page. Check the address and try Go again.</p>")
           st = set_status(st, "Fetch failed - check address, press Go to retry")
         }
@@ -526,8 +697,12 @@ fn main() !io {
     // 4. EVENT LOOP
     if wl_host_poll_event(ev) > 0 {
       etype := ev[0]
-      if etype == 1 { // Quit
+      if etype == 1 { // Quit (red O / compositor close): normal exit 0
         st.running = false
+      } else if etype == 9 { // Wayland connection lost: real error
+        eprint("gist: Wayland connection lost, exiting\n")
+        wl_host_shutdown()
+        exit(1)
       } else if etype == 2 { // Resize (w, h)
         if ev[1] > 0 && ev[2] > 0 && ev[1] <= max_w && ev[2] <= max_h {
           st.win_w = ev[1]
@@ -561,12 +736,20 @@ fn main() !io {
           st = set_status(st, "Loading...")
           st.needs_redraw = true
         } else if str_eq(hit_id, "nav_go") || str_eq(hit_id, "nav_reload") {
-          if str_eq(hit_id, "nav_go") { st = push_history(st) }
-          st.refresh_chain = 0
-          st.needs_nav = true
-          st.loading_shown = false
-          st = set_status(st, "Loading...")
-          st.needs_redraw = true
+          typed_ok := 1
+          if str_eq(hit_id, "nav_go") {
+            tr := apply_typed_url(st)
+            st = tr.st
+            typed_ok = tr.ok
+            if typed_ok == 1 { st = push_history(st) }
+          }
+          if typed_ok == 1 {
+            st.refresh_chain = 0
+            st.needs_nav = true
+            st.loading_shown = false
+            st = set_status(st, "Loading...")
+            st.needs_redraw = true
+          }
         } else if str_eq(hit_id, "url_bar") {
           st = set_status(st, "Type an address, Enter or Go to load it")
           st.needs_redraw = true
@@ -576,8 +759,119 @@ fn main() !io {
             node := active_doc.nodes[idx]
             href := sub(active_doc.text_pool, node.target_off, node.target_off + node.target_len)
             eb3 := eff_base(st)
-            if len(resolve_url(eb3, len(eb3), href)) == 0 {
-              st = set_status(st, "That link is not a web address gist can follow")
+            frag_jump := -1
+            href_start := 0
+            for href_start < len(href) && href[href_start] <= 32 { href_start += 1 }
+            if len(href) - href_start >= 1 && href[href_start] == 35 {
+              // Same-page TOC link: jump to the node whose
+              // aux carries that id (percent-decoded).
+              frag := alloc(u8, len(href))
+              fp := 0
+              fi := href_start + 1
+              for fi < len(href) {
+                // A :~: directive is not part of the id.
+                if href[fi] == 58 && fi + 2 < len(href)
+                  && href[fi + 1] == 126
+                  && href[fi + 2] == 58 { break }
+                if href[fi] == 37 && fi + 2 < len(href) {
+                  hv := 0
+                  ok_hex := true
+                  for hj in 1..3 {
+                    hc := href[fi + hj]
+                    hv = hv * 16
+                    if hc >= 48 && hc <= 57 { hv += i64(hc - 48) }
+                    else if hc >= 97 && hc <= 102 { hv += i64(hc - 87) }
+                    else if hc >= 65 && hc <= 70 { hv += i64(hc - 55) }
+                    else { ok_hex = false }
+                  }
+                  if ok_hex {
+                    frag[fp] = u8(hv)
+                    fp += 1
+                    fi += 3
+                    continue
+                  }
+                }
+                frag[fp] = href[fi]
+                fp += 1
+                fi += 1
+              }
+              for idx2 in 0..active_doc.node_count {
+                cand := active_doc.nodes[idx2]
+                if cand.aux_len == fp {
+                  same := true
+                  for k in 0..fp {
+                    if active_doc.text_pool[cand.aux_off + k] != frag[k] { same = false }
+                  }
+                  if same { frag_jump = idx2; break }
+                }
+              }
+              // Text fragment: jump to the first block
+              // carrying the quoted text (gist does not
+              // highlight it, and the label said so).
+              text_term := text_fragment_term(href, 0,
+                len(href), false)
+              text_jump := -1
+              if len(text_term) > 0 {
+                for idx3 in 0..active_doc.node_count {
+                  cand3 := active_doc.nodes[idx3]
+                  if pool_contains_ci(active_doc.text_pool,
+                    cand3.text_off, cand3.text_len,
+                    text_term) {
+                    text_jump = idx3
+                    break
+                  }
+                }
+              }
+              if frag_jump >= 0 {
+                st.scroll_idx = frag_jump
+                st = set_status(st, "Jumped to section")
+                st.needs_redraw = true
+              } else if text_jump >= 0 {
+                st.scroll_idx = text_jump
+                end_term2 := text_fragment_term(href, 0,
+                  len(href), true)
+                if len(end_term2) > 0
+                  && text_fragment_range_state(active_doc,
+                    text_term, end_term2) == 2 {
+                  st = set_status(st, "Jumped to quoted text; range end not found on this page")
+                } else {
+                  st = set_status(st, "Jumped to quoted text; no highlight in gist")
+                }
+                st.needs_redraw = true
+              } else if len(text_term) > 0 {
+                st = set_status(st, "Quoted text not found on this page")
+                st.needs_redraw = true
+              } else if fp == 0
+                || (fp == 3
+                  && (frag[0] == 116 || frag[0] == 84)
+                  && (frag[1] == 111 || frag[1] == 79)
+                  && (frag[2] == 112 || frag[2] == 80)) {
+                // "#" / "#top": top of the page, id or no id.
+                st.scroll_idx = 0
+                st = set_status(st, "Jumped to top")
+                st.needs_redraw = true
+              } else {
+                st = set_status(st, "No such section on this page")
+                st.needs_redraw = true
+              }
+            } else if len(resolve_url(eb3, len(eb3), href)) == 0 {
+              // Say which kind, with the address: a mailto
+              // the reader can copy beats a generic refusal.
+              if scheme_is(href, "mailto") || scheme_is(href, "tel")
+                || scheme_is(href, "sms") {
+                msg := alloc(u8, 300)
+                pre := "Not followed by gist: "
+                mp := 0
+                for k in 0..len(pre) { msg[mp] = pre[k]; mp += 1 }
+                for k in 0..len(href) {
+                  if mp < 290 { msg[mp] = href[k]; mp += 1 }
+                }
+                st = set_status(st, sub(msg, 0, mp))
+              } else if scheme_is(href, "javascript") || scheme_is(href, "vbscript") {
+                st = set_status(st, "Script link: gist never runs JavaScript")
+              } else {
+                st = set_status(st, "That link is not a web address gist can follow")
+              }
               st.needs_redraw = true
             } else {
               if st.visited_count < 128 {
@@ -594,6 +888,36 @@ fn main() !io {
           }
         } else if starts_with(hit_id, "btn_") || starts_with(hit_id, "in_") {
           st = set_status(st, "Forms are read-only in gist for now")
+          st.needs_redraw = true
+        } else if starts_with(hit_id, "details_") {
+          st = set_status(st, "Details are shown expanded in gist")
+          st.needs_redraw = true
+        } else if starts_with(hit_id, "dialog_") {
+          st = set_status(st, "Dialogs are shown inline in gist")
+          st.needs_redraw = true
+        } else if starts_with(hit_id, "popover_") {
+          st = set_status(st, "Popovers are shown inline in gist")
+          st.needs_redraw = true
+        } else if starts_with(hit_id, "hidden_") {
+          st = set_status(st, "Hidden-until-found sections are shown inline in gist")
+          st.needs_redraw = true
+        } else if starts_with(hit_id, "inert_") {
+          st = set_status(st, "Inert sections are shown in gist; links still work here")
+          st.needs_redraw = true
+        } else if starts_with(hit_id, "clickable_") {
+          st = set_status(st, "Script-clickable sections cannot be clicked in gist; links inside still work")
+          st.needs_redraw = true
+        } else if starts_with(hit_id, "editable_") {
+          st = set_status(st, "Editable sections are read-only in gist")
+          st.needs_redraw = true
+        } else if starts_with(hit_id, "draggable_") {
+          st = set_status(st, "Draggable sections cannot be dragged in gist")
+          st.needs_redraw = true
+        } else if starts_with(hit_id, "noscript_") {
+          st = set_status(st, "No-JavaScript content is shown inline in gist")
+          st.needs_redraw = true
+        } else if starts_with(hit_id, "shadow_") {
+          st = set_status(st, "Component content is shown inline in gist")
           st.needs_redraw = true
         }
       } else if etype == 8 { // Hover (x, y): link highlight state
@@ -613,12 +937,16 @@ fn main() !io {
         }
       } else if etype == 6 { // Enter -> Navigate
         if st.url_len > 0 {
-          st = push_history(st)
-          st.refresh_chain = 0
-          st.needs_nav = true
-          st.loading_shown = false
-          st = set_status(st, "Loading...")
-          st.needs_redraw = true
+          tr2 := apply_typed_url(st)
+          st = tr2.st
+          if tr2.ok == 1 {
+            st = push_history(st)
+            st.refresh_chain = 0
+            st.needs_nav = true
+            st.loading_shown = false
+            st = set_status(st, "Loading...")
+            st.needs_redraw = true
+          }
         }
       } else if etype == 7 { // Backspace
         if st.url_len > 0 {
@@ -636,6 +964,16 @@ fn main() !io {
   }
 
   wl_host_shutdown()
+  // Normal close must exit 0, deterministically (Erin 2026-12-21:
+  // closing gist made erin.sh print COMPLETELY FAILED though
+  // nothing was wrong). Falling off main returns 0 in the tok
+  // runtime, but that still runs libc teardown (atexit handlers,
+  // library destructors, resolver-thread cleanup) where an
+  // on-box-only fault turns a clean close into a nonzero verdict.
+  // exit(0) here makes the verdict match what Erin did. Real
+  // errors keep their nonzero exits above (init failure,
+  // connection lost).
+  exit(0)
 }
 fn tu_compile_and_paint(src:[]u8, w:i64, h:i64, pixels:[]u8) -> i64 !io {
   rc := tu_compile(src, "", w, h)

@@ -17,21 +17,111 @@ struct GistNode {
   kind: NodeKind,
   text_off: i64,
   text_len: i64,
-  target_off: i64,   // href for Link/Media, src for Image, field name for Input, form action for Button
-  target_len: i64,
+  target_off: i64,   // href for Link/Media, src for Image, field name for Input,
+  target_len: i64,   // effective action for Button, form action for a form note
   form_id: i64,
   // Heading: 0=title, 1..6 = h1..h6. Link: 0=plain, 1..6 =
-  // linked heading of that level. Paragraph/TableRow: style
+  // linked heading of that level, 7/8/9 = linked-card
+  // body/meta/bold body. Card members (Link/Image/Rule)
+  // carry form_id = -card_id; nested interactive nodes keep
+  // their own form_id and split the card. Paragraph/TableRow: style
   // flags (1=strong/header, 2=em). ListItem: depth*1000 +
-  // number (0=bullet). Media: 1=video, 2=audio. Input subtype:
-  // 0 text, 1 password, 2 checkbox, 3 radio (+100 = checked),
-  // 4 submit-like, 5 file, 6 select, 7 textarea with content,
-  // 17 textarea showing placeholder. Hidden inputs get no node.
+  // number when 1..999 (0=bullet or out of that range);
+  // the true marker value is in img_w and its kind in
+  // img_h (0 bullet, 1 decimal, 2/3 alpha, 4/5 roman),
+  // so start/reversed/value/type render honestly. Media: 1=video, 2=audio,
+  // +4 referrerpolicy=unsafe-url. Input subtype:
+  // 0 text value, 8 placeholder/type only, 1 password,
+  // 2 checkbox, 3 radio, 4 submit-like, 5 file, 6 select
+  // (img_w = option count, img_h = 1 chosen disabled),
+  // 7 textarea with content, 17 textarea showing placeholder.
+  // Paragraph level 512..519 =
+  // popover / hidden=until-found / inert / clickable /
+  // editable / editable+clickable / draggable /
+  // no-JavaScript-content marker
+  // (text composed by the parser, bold blue, click
+  // answered by main; content indented under it
+  // except inert).
+  // Paragraph level bits: 128 form note (target = the
+  // action, judged at emit), 256 method=dialog form note
+  // (no submission at all). 1 strong (also <dt> term,
+  // caption, legend), 2 em/dim, 4 summary
+  // (details disclosure line), 8 summary was open in the
+  // source (content is shown either way; collapsed is
+  // marked in the render), 16 dialog marker line, 32 the
+  // dialog was open in the source (content shown either
+  // way; closed is marked), 64 <dd> definition (indented
+  // under its term; strong/em bits still apply).
+  // TableRow level: 1 header
+  // (thead or all-th row), 2 footer (tfoot), 0 body.
+  // Level hundreds: +100 checked, +200 disabled, +400
+  // readonly, +800 required, +1600 form= associated
+  // with a form it is not nested in, +3200 form= names
+  // no form on the page (ownerless), +6400 payment-card
+  // field (cc-number/cc-csc/cc-exp; judged like a
+  // password field, value masked)
+  // (Button level = flags only).
+  // Hidden inputs get no node. Forms are read-only: clicking
+  // a field says so, nothing is ever submitted.
   level: i64,
   aux_off: i64,      // poster URL for Media, label for Input
   aux_len: i64,
-  img_w: i64,        // declared width for Image; option count for select
-  img_h: i64,        // declared height attr for Image, 0 = unknown
+  img_w: i64,        // declared width for Image; option count for select;
+                     // trust flags for Link/Button/submit-Input/form note:
+                     // 1 new-window target, 2 download (Link),
+                     // 4 formaction present, 8 formtarget present,
+                     // 16 the form itself targets a new window,
+                     // 32 meta-refresh Continue link (Link),
+                     // 4 rel=me, 8 rel=author, 16 rel=opener,
+                     // 64 rel=sponsored, 128 rel=ugc,
+                     // 16777216 rel=canonical (head link,
+                     // shown only cross-host/downgrade),
+                     // 33554432 rel=license, 67108864
+                     // rel=help, 134217728 head-surfaced
+                     // identity/license/help/next/prev,
+                     // 268435456 rel=next, 536870912
+                     // rel=prev, 1073741824 attributionsrc,
+                     // 2147483648 rel=bookmark, 4294967296
+                     // rel=tag, 8589934592 rel=first,
+                     // 17179869184 rel=last, 34359738368
+                     // rel=up, 68719476736 rel=external,
+                     // 137438953472 rel=search,
+                     // 274877906944 rel=index,
+                     // 549755813888 rel=contents (Link);
+                     // Button/submit-Input instead: 32
+                     // formmethod=get, 64 =post, 128 =dialog,
+                     // 256/512/1024 formenctype reroute to
+                     // multipart/text-plain/url-encoded;
+                     // form note: 256/512 = POST enctype
+                     // multipart/text-plain; 4096 non-UTF-8
+                     // accept-charset (value in extra);
+                     // 8192 autocomplete=off ask;
+                     // 2048 novalidate
+                     // (form note) / formnovalidate reroute
+                     // (Button/submit-Input);
+                     // above bit 8, hreflang primary subtag
+                     // packed base-32 (see hreflang_flags);
+                     // 8388608 referrerpolicy=unsafe-url
+                     // (Link). Image level: 1 = same for
+                     // an image source, 2 = submit-button
+                     // picture (click: forms read-only),
+                     // 4 = attributionsrc, 8 = crossorigin
+                     // use-credentials, 16 = linked ismap
+  img_h: i64,        // declared height attr for Image, 0 = unknown;
+                     // ListItem marker kind (see level)
+  extra_off: i64,    // download filename for Link; formaction for
+  extra_len: i64,    // Button/submit-Input (len 0 + flag 4 = this page);
+                     // accept-charset value for a form note
+  ping_off: i64,     // <a>/<area> ping= URL list (Link); a full
+  ping_len: i64,     // browser POSTs to each on click, gist never does
+  type_off: i64,     // <a>/<area> type= advisory MIME (Link),
+  type_len: i64,     // judged against the address extension
+  // Grouping indent: 0 = column edge. Content of a
+  // <details>/<dialog> (and a merged srcdoc document) is
+  // +1 under its summary/marker line, nesting accumulates;
+  // the marker itself stays at the parent level. The
+  // transpiler renders 24px per level, capped at 4.
+  indent: i64,
 }
 
 struct GistDoc {
@@ -57,4 +147,121 @@ struct GistDoc {
   refresh_off: i64,
   refresh_len: i64,
   refresh_delay: i64,
+}
+
+// Ordered-list marker (round 69): kind 0 bullet,
+// 1 decimal, 2 lower-alpha, 3 upper-alpha,
+// 4 lower-roman, 5 upper-roman. Alpha/roman fall
+// back to decimal outside their range (zero,
+// negative, roman > 3999), as CSS does. Writes
+// the marker including its trailing dot (bullet:
+// just "-") and returns the new position. Shared
+// by the parser (linked-card list items bake the
+// marker into their text) and the transpiler.
+fn list_marker_to_buf(buf: []u8, pos: i64,
+  val: i64, kind: i64) -> i64 {
+  p := pos
+  if kind == 0 {
+    buf[p] = 45
+    ret p + 1
+  }
+  if (kind == 2 || kind == 3) && val >= 1 {
+    tmp := alloc(u8, 16)
+    tn := 0
+    n := val
+    for n > 0 && tn < 16 {
+      n -= 1
+      c := u8(97 + n - (n / 26) * 26)
+      if kind == 3 { c = c - 32 }
+      tmp[tn] = c
+      tn += 1
+      n = n / 26
+    }
+    for tn > 0 {
+      tn -= 1
+      buf[p] = tmp[tn]
+      p += 1
+    }
+    buf[p] = 46
+    ret p + 1
+  }
+  if (kind == 4 || kind == 5)
+    && val >= 1 && val <= 3999 {
+    n := val
+    for n > 0 {
+      sym := "i"
+      sub_v := 1
+      if n >= 1000 {
+        sym = "m"
+        sub_v = 1000
+      } else if n >= 900 {
+        sym = "cm"
+        sub_v = 900
+      } else if n >= 500 {
+        sym = "d"
+        sub_v = 500
+      } else if n >= 400 {
+        sym = "cd"
+        sub_v = 400
+      } else if n >= 100 {
+        sym = "c"
+        sub_v = 100
+      } else if n >= 90 {
+        sym = "xc"
+        sub_v = 90
+      } else if n >= 50 {
+        sym = "l"
+        sub_v = 50
+      } else if n >= 40 {
+        sym = "xl"
+        sub_v = 40
+      } else if n >= 10 {
+        sym = "x"
+        sub_v = 10
+      } else if n >= 9 {
+        sym = "ix"
+        sub_v = 9
+      } else if n >= 5 {
+        sym = "v"
+        sub_v = 5
+      } else if n >= 4 {
+        sym = "iv"
+        sub_v = 4
+      }
+      for k in 0..len(sym) {
+        c := sym[k]
+        if kind == 5 { c = c - 32 }
+        buf[p] = c
+        p += 1
+      }
+      n -= sub_v
+    }
+    buf[p] = 46
+    ret p + 1
+  }
+  // Decimal (kind 1 and every fallback).
+  v := val
+  if v < 0 {
+    buf[p] = 45
+    p += 1
+    v = 0 - v
+  }
+  tmp2 := alloc(u8, 16)
+  tn2 := 0
+  if v == 0 {
+    tmp2[0] = 48
+    tn2 = 1
+  }
+  for v > 0 && tn2 < 16 {
+    tmp2[tn2] = u8(48 + v - (v / 10) * 10)
+    tn2 += 1
+    v = v / 10
+  }
+  for tn2 > 0 {
+    tn2 -= 1
+    buf[p] = tmp2[tn2]
+    p += 1
+  }
+  buf[p] = 46
+  ret p + 1
 }

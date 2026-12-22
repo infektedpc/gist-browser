@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,11 @@ enum {
     EV_SCROLL = 3,
     EV_KEY = 5,
     EV_CHAR = 6,
+    /* Connection lost is NOT a normal quit: main.tok exits 1 on
+       this so erin.sh's verdict stays honest (a compositor death
+       must not read as a clean close, and a clean close must not
+       read as a failure). */
+    EV_DISCONNECT = 9,
 };
 
 typedef struct {
@@ -276,6 +282,12 @@ static int pump_display(int timeout_ms) {
 
 // --- Public Tok ABI ---
 int64_t wl_host_init(int64_t w, int64_t h) {
+    /* A write to a dead compositor/curl peer must return EPIPE,
+       never kill the process with SIGPIPE (exit 141 reads as a
+       crash in erin.sh's verdict after an otherwise normal
+       close). libwayland sends with MSG_NOSIGNAL, but present/
+       shutdown flushes and libcurl do not all guarantee it. */
+    signal(SIGPIPE, SIG_IGN);
     win_w = (int)w; win_h = (int)h;
     xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (!xkb_ctx) return -1;
@@ -312,7 +324,7 @@ int64_t wl_host_poll_event_raw(int64_t *out_type, int64_t *out_a, int64_t *out_b
     // frame before a fetch), but always read the socket so input
     // arrives and ping gets its pong.
     if (pump_display(ev_head == ev_tail ? 16 : 0) < 0 && ev_head == ev_tail) {
-        push_ev(EV_QUIT, 0, 0); // connection lost: exit visibly, never freeze
+        push_ev(EV_DISCONNECT, 0, 0); // connection lost: exit visibly, never freeze
     }
     if (ev_head == ev_tail) {
         *out_type = EV_NONE;
@@ -355,7 +367,11 @@ int64_t wl_host_present(const uint8_t *rgba, int64_t len, int64_t w, int64_t h) 
 }
 int64_t wl_host_shutdown(void) {
   if (display) {
-    wl_display_flush(display);
+    /* Flushing an already-errored display is pointless and, on a
+       socket the compositor has closed, is the last chance for a
+       normal close to die nonzero. Only flush a healthy display;
+       disconnect is safe either way. */
+    if (wl_display_get_error(display) == 0) wl_display_flush(display);
     wl_display_disconnect(display);
     display = NULL;
   }
