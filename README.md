@@ -842,3 +842,7 @@ red-O shell work is held separately; not done here).
   `(picture-in-picture disabled in a full
   browser)`; media with no `controls` reads
   `(no play controls in a full browser)`.
+
+## Licence
+
+GPL-3.0-or-later (see LICENSE). Dependencies keep their own licences.
